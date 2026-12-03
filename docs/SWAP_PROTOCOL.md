@@ -145,7 +145,7 @@ Every message has the Dispatch's common fields (Dispatch §5.3): `v`, `kind`, `m
   "contract": "<signed swap.contract>", "swap_id": "<uuid>",
   "lockup": { "address": "<bech32>", "script": "<hex>", "amount_sat": "250000", "timeout_block_height": 870144 },
   "state": "in_transit", "state_at": "<acceptance time of its swap.status>",
-  "owner_ref": "bitkit-swap-v4:<58 chars>",
+  "owner_ref": "bitkit-swap-v4:<43 base64url chars>",
   "observed": { "funding_txid": "<hex>", "claim_txid": "<hex>" },
   "paykit": { "attempt_id": "<16 bytes, base64url>" } }
 ```
@@ -220,7 +220,7 @@ So no direct recovery call is needed: the Dispatch carries only status, which th
 
 The rules belong to the Paykit team, in Paykit's spec next to its paying order (Paykit v0.2 §7), and ben-kaufman's team follows up with them (#302). This protocol gives them:
 
-- **Attempt first.** The payer writes Paykit's `attempt` (Paykit v0.2 §7.2 step 1) before `swap.commit`. The `swaps` record names the attempt, and the payer's Paykit record names the provider and the `quote_id`, so a restore finds both. The attempt's `orphan_after` covers the swap's longest path: for a reverse swap, until the hold invoice can no longer settle (up to 216 blocks, about 36 hours); for a submarine swap, until the refund timeout plus a claim window.
+- **Attempt first.** The payer writes Paykit's `attempt` (Paykit v0.2 §7.2 step 1) before `swap.commit`. The paying app's journal names the provider and the `quote_id`, and the `swaps` record names the attempt. Paykit's records have no field for a swap (`payer_activity`, Paykit v0.2 wire 5.3), so another own app or a restored wallet finds the attempt through the `swaps` record. The attempt's `orphan_after` covers the swap's longest path: for a reverse swap, until the hold invoice can no longer settle (up to 216 blocks, about 36 hours); for a submarine swap, until the refund timeout plus a claim window.
 - **Handoff.** Money moves when the owner pays the hold invoice (reverse) or broadcasts the lockup (submarine), not at the commit. The handoff window of Paykit v0.2 §7.2 applies to that step.
 - **Amount check.** The payee's amount is exact (Section 7.1). The largest fee is the quote's service and on-chain fees plus the owner's claim fee budget.
 - **Completion evidence.** The payer marks the request paid when it verifies the confirmed claim output paying the payee's address and amount (reverse), or a preimage matching the payee's Lightning invoice (submarine). The preimage comes from whichever arrives first: `swap.status` from `InvoicePaid` on, an answer to `swap.status_request`, the provider's claim on chain, or the payee's receipt. The payee verifies the payment as any other.
