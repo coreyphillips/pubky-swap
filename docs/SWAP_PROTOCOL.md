@@ -122,7 +122,7 @@ Every message has the Dispatch's common fields (Dispatch §5.3): `v`, `kind`, `m
 | `swap.status` | Provider to owner | Dispatch | `quote_id`, `swap_id`, `state` (the leg status), `detail` (the `SwapState`), optional `reference` (a txid), optional `claimable`, optional `preimage` | `swap.commit` or `swap.status_request` |
 | `swap.status_request` | Owner to provider | Dispatch | `quote_id` | |
 | `swap.list_request` | Owner to provider | Dispatch | optional `after` cursor | |
-| `swap.list` | Provider to owner | Dispatch | the owner's swaps with `owner_ref`, as `SwapListResponse` | `swap.list_request` |
+| `swap.list` | Provider to owner | Dispatch | the owner's swaps with `owner_ref`, as `SwapList` | `swap.list_request` |
 | `swap.refusal` | Provider to owner | Either | `code`, `reason` | Any request |
 
 - **On the quote endpoint**, `swap.rfq` and `swap.quote` travel in the frame of Section 4, signed by each side's app key but not sealed, as the same JSON a message on the Dispatch carries. So the commit can name the quote in `refs` whichever carrier brought it.
