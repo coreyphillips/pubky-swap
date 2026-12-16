@@ -1195,6 +1195,18 @@ mod tests {
         assert_eq!(read.hash, hash(&json));
         assert_eq!((read.from, read.to), ([3; 32], [5; 32]));
         assert!(Chained::<Contract>::parse(&json).is_err());
+        // A `swap.contract` whose body is a valid commit is still not a commit.
+        let json = Message::new(
+            "swap.contract",
+            sender,
+            [5; 32],
+            1_700_000_000_000,
+            vec![[1; 32]],
+            body(commit()),
+        )
+        .and_then(|m| m.to_json())
+        .expect("message");
+        assert!(Chained::<Commit>::parse(&json).is_err());
         let mut bad = commit();
         bad["owner_ref"] = json!("");
         let json = Message::new(
