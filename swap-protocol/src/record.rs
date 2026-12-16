@@ -278,6 +278,15 @@ fn hash_text(bytes: &[u8]) -> String {
     b64(&hash(bytes))
 }
 
+/// `record` as written before its compaction: the compaction's hashes stand for messages the
+/// record no longer holds, so only the compaction goes.
+fn without_compaction(record: &SwapRecord) -> SwapRecord {
+    SwapRecord {
+        compacted: None,
+        ..record.clone()
+    }
+}
+
 /// The compacted hash of a quote frame, from its base64url text.
 fn frame_hash(frame: &str) -> Option<String> {
     unb64(frame).ok().map(|bytes| hash_text(&bytes))
@@ -363,6 +372,52 @@ pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOn
     same("dir", &stored.dir, &mine.dir)?;
     same("quote_id", &stored.quote_id, &mine.quote_id)?;
     same("owner_ref", &stored.owner_ref, &mine.owner_ref)?;
+    // A write that brings `uploaded` or `recovered: true` the other side lacks: an upload
+    // gets its flag from the first write over it, so the flag can arrive with that write.
+    let doubts = |side: &SwapRecord, other: &SwapRecord| {
+        side.uploaded && !other.uploaded
+            || side.recovered == Some(true) && other.recovered.is_none()
+    };
+    // Evidence the other way of a stored timeout pair: its flags stay `true`, but the swap
+    // may have been funded or claimed after all, so it isn't final.
+    let new_evidence = |side: &SwapRecord, other: &SwapRecord| match side.dir {
+        Dir::Reverse => {
+            side.observed.funding_txid.is_some()
+                && side.observed.funding_txid != other.observed.funding_txid
+                || side.observed.claim_txid.is_some()
+                    && side.observed.claim_txid != other.observed.claim_txid
+        }
+        Dir::Submarine => {
+            side.observed.funding_txid.is_some()
+                && side.observed.funding_txid != other.observed.funding_txid
+                || side.preimage.is_some() && other.preimage.is_none()
+        }
+    };
+    let contradicts_pair =
+        stored.unfunded && stored.timed_out && (new_evidence(mine, stored) || doubts(mine, stored));
+    // A compaction is written only on a final swap (Section 6). One onto a stored record
+    // that isn't final, that is final at another time, or that this merge's evidence makes
+    // not final, was prepared before the swap changed: before a late lockup, contract or
+    // refusal reached the stored record. It is dropped before its hashes are checked
+    // against messages it never saw, and the merge goes on with the stored messages.
+    // Dropping one that holds a contract the stored record lacks would lose that contract,
+    // so that one conflicts, stale or not.
+    // Two times are the same `final_at` only when both read as the same instant.
+    let time = |at: &Option<String>| at.as_deref().and_then(|s| parse_rfc3339(s).ok());
+    let compacts = stored.compacted.is_none() && mine.compacted.is_some();
+    if compacts {
+        let new_contract = mine
+            .compacted
+            .as_ref()
+            .is_some_and(|c| c.contract.is_some());
+        if new_contract && stored.contract.is_none() {
+            return Err(SetOnceConflict("compacted"));
+        }
+        let other_final = mine.final_at.is_some() && time(&mine.final_at) != time(&stored.final_at);
+        if time(&stored.final_at).is_none() || other_final || contradicts_pair {
+            return merge(stored, &without_compaction(mine));
+        }
+    }
     let compacted = once("compacted", &stored.compacted, &mine.compacted)?;
     let (quote, commit, contract, refusal) = if let Some(c) = &compacted {
         // A full side's messages must be the ones the compaction hashed: a different one is
@@ -434,12 +489,6 @@ pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOn
         (stored.state, stored.detail, stored.state_at.clone())
     };
     let unfunded_alone = |r: &SwapRecord| r.unfunded && !r.timed_out;
-    // A write that brings `uploaded` or `recovered: true` the other side lacks: an upload
-    // gets its flag from the first write over it, so the flag can arrive with that write.
-    let doubts = |side: &SwapRecord, other: &SwapRecord| {
-        side.uploaded && !other.uploaded
-            || side.recovered == Some(true) && other.recovered.is_none()
-    };
     // The post-timeout `unfunded` and `timed_out` pair is written only on a record with no
     // funding txid recorded (swap spec Section 6, Final): merged over one, it is dropped.
     // So is it over a claim that may have been broadcast on a reverse swap, or a preimage the
@@ -463,41 +512,6 @@ pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOn
         full.is_some() || c.as_ref().is_some_and(|c| c.contract.is_some())
     };
     let adds_contract = !holds(&stored.contract, &stored.compacted) && holds(&contract, &compacted);
-    // So does evidence the other way of a stored timeout pair: its flags stay `true`, but the
-    // swap may have been funded or claimed after all.
-    let new_evidence = |side: &SwapRecord, other: &SwapRecord| match side.dir {
-        Dir::Reverse => {
-            side.observed.funding_txid.is_some()
-                && side.observed.funding_txid != other.observed.funding_txid
-                || side.observed.claim_txid.is_some()
-                    && side.observed.claim_txid != other.observed.claim_txid
-        }
-        Dir::Submarine => {
-            side.observed.funding_txid.is_some()
-                && side.observed.funding_txid != other.observed.funding_txid
-                || side.preimage.is_some() && other.preimage.is_none()
-        }
-    };
-    let contradicts_pair =
-        stored.unfunded && stored.timed_out && (new_evidence(mine, stored) || doubts(mine, stored));
-    // A compaction is written only on a final swap (Section 6). One prepared before the
-    // stored record lost its `final_at`, before this merge clears it, or on another
-    // `final_at` than the stored one is stale: it is dropped, and the merge goes on with
-    // the stored messages, since the swap may still need a claim or a refund. The app
-    // compacts again once the swap is final. A compaction holding a contract the stored
-    // record lacks can't be dropped without losing that contract, so it conflicts.
-    let compacts = stored.compacted.is_none() && mine.compacted.is_some();
-    if compacts && adds_contract {
-        return Err(SetOnceConflict("compacted"));
-    }
-    let other_final = mine.final_at.is_some() && mine.final_at != stored.final_at;
-    if compacts && (stored.final_at.is_none() || other_final || contradicts_pair) {
-        let uncompacted = SwapRecord {
-            compacted: None,
-            ..mine.clone()
-        };
-        return merge(stored, &uncompacted);
-    }
     let final_at = if compacted.is_some() {
         stored.final_at.clone().or_else(|| mine.final_at.clone())
     } else if adds_contract || contradicts_pair {
@@ -782,6 +796,7 @@ pub(crate) mod tests {
     fn test_record_merge_refuses_compaction_that_drops_a_contract() {
         let mut stored = base();
         stored.contract = Some(kept("c"));
+        stored.final_at = Some("2026-12-11T12:00:00.000Z".into());
         let mut mine = base();
         mine.compacted = Some(compacted(None));
         assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("contract")));
@@ -791,6 +806,7 @@ pub(crate) mod tests {
     fn test_record_merge_never_compacts_a_user_resolved_record_without_contract() {
         let mut stored = base();
         stored.user_resolved = true;
+        stored.final_at = Some("2026-12-11T12:00:00.000Z".into());
         let mut mine = base();
         mine.compacted = Some(compacted(None));
         assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("compacted")));
@@ -819,14 +835,15 @@ pub(crate) mod tests {
         mine.quote = None;
         mine.commit = None;
         mine.compacted = Some(compacted(Some(&kept("c"))));
-        assert!(merge(&stored, &mine).is_ok());
-        assert!(merge(&mine, &stored).is_ok());
+        assert!(merge(&stored, &mine).expect("merges").compacted.is_some());
+        assert!(merge(&mine, &stored).expect("merges").compacted.is_some());
     }
 
     #[test]
     fn test_record_merge_refuses_a_compaction_of_other_messages() {
         let mut stored = base();
         stored.contract = Some(kept("c"));
+        stored.final_at = Some("2026-12-11T12:00:00.000Z".into());
         let mut mine = base();
         mine.compacted = Some(compacted(Some(&kept("other"))));
         assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("contract")));
@@ -843,6 +860,7 @@ pub(crate) mod tests {
         let mut broken = kept("c");
         broken.msg = "not*base64".into();
         stored.contract = Some(broken);
+        stored.final_at = Some("2026-12-11T12:00:00.000Z".into());
         let mut mine = base();
         mine.compacted = Some(compacted(None));
         assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("contract")));
@@ -866,6 +884,8 @@ pub(crate) mod tests {
         // A stored full refusal the incoming compaction doesn't hold would be lost.
         let mut full = base();
         full.refusal = Some(refusal("r2"));
+        // A final swap: a compaction onto one that isn't is dropped unchecked.
+        full.final_at = Some("2026-12-11T12:00:00.000Z".into());
         let mut incoming = base();
         let mut c = compacted(None);
         c.refusal = kept_hash(&kept("r1"));
@@ -1053,10 +1073,52 @@ pub(crate) mod tests {
         let merged = merge(&again, &compaction).expect("merges");
         assert!(kept_messages(&merged));
         assert_eq!(merged.final_at, again.final_at);
+        // Or a late contract reached the stored record after the compaction was prepared:
+        // its hashes are never checked against a message it never saw.
+        let mut late_contract = final_by_timeout();
+        late_contract.final_at = None;
+        late_contract.contract = Some(kept("c"));
+        let merged = merge(&late_contract, &compaction).expect("merges");
+        assert!(kept_messages(&merged) && merged.contract.is_some());
+        // The same instant written another way is the same `final_at`.
+        let mut same_instant = final_by_timeout();
+        same_instant.final_at = Some("2026-12-11T12:00:00Z".into());
+        assert!(merge(&same_instant, &compaction)
+            .expect("merges")
+            .compacted
+            .is_some());
+        // Made stale by this merge's evidence while the stored record gained a refusal its
+        // hashes never saw: dropped, not a conflict on the refusal.
+        let mut refused = final_by_timeout();
+        refused.refusal = Some(KeptRefusal {
+            message: kept("r"),
+            request: None,
+        });
+        let mut evidence = compaction.clone();
+        evidence.preimage = Some("p".into());
+        let merged = merge(&refused, &evidence).expect("merges");
+        assert!(kept_messages(&merged) && merged.refusal.is_some());
+        assert!(merged.final_at.is_none());
+        // A stored `final_at` that doesn't read isn't final.
+        let mut unread = final_by_timeout();
+        unread.final_at = Some("soon".into());
+        assert!(kept_messages(&merge(&unread, &compaction).expect("merges")));
+        // An unreadable `final_at` matches nothing.
+        let mut unreadable = compaction.clone();
+        unreadable.final_at = Some("soon".into());
+        assert!(kept_messages(
+            &merge(&final_by_timeout(), &unreadable).expect("merges")
+        ));
         // One that adds a contract the stored record lacked can't be dropped without losing
-        // the contract.
+        // the contract, whether the stored record isn't final or this merge makes it so.
         let mut with_contract = compaction.clone();
         with_contract.compacted = Some(compacted(Some(&kept("c"))));
+        let mut not_final = final_by_timeout();
+        not_final.final_at = None;
+        assert_eq!(
+            merge(&not_final, &with_contract),
+            Err(SetOnceConflict("compacted"))
+        );
         assert_eq!(
             merge(&final_by_timeout(), &with_contract),
             Err(SetOnceConflict("compacted"))
@@ -1131,7 +1193,10 @@ pub(crate) mod tests {
     fn test_record_merge_refuses_a_compaction_of_another_commit() {
         let mut stored = base();
         stored.commit = Some(kept("other"));
+        stored.final_at = Some("2026-12-11T12:00:00.000Z".into());
         let mut mine = base();
+        mine.quote = None;
+        mine.commit = None;
         mine.compacted = Some(compacted(None));
         assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("commit")));
     }
@@ -1140,6 +1205,7 @@ pub(crate) mod tests {
     fn test_record_merge_refuses_a_compaction_dropping_a_stored_refusal() {
         let mut stored = base();
         stored.contract = Some(kept("c"));
+        stored.final_at = Some("2026-12-11T12:00:00.000Z".into());
         stored.refusal = Some(KeptRefusal {
             message: kept("r1"),
             request: None,
@@ -1153,6 +1219,7 @@ pub(crate) mod tests {
     fn test_record_merge_refuses_a_compaction_of_another_refusal_beside_a_contract() {
         let mut stored = base();
         stored.contract = Some(kept("c"));
+        stored.final_at = Some("2026-12-11T12:00:00.000Z".into());
         stored.refusal = Some(KeptRefusal {
             message: kept("r1"),
             request: None,
