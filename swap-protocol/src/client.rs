@@ -2,9 +2,10 @@
 //! kinds an app accepts, the `swap.swaps` collection, and the receive step.
 //!
 //! The receive step keeps each verified message, as swap spec Section 6 keeps messages, in
-//! the protocol's local store under [`INBOX_PREFIX`], keyed by its position in the inbox so a
-//! scan returns messages in the order the inbox accepted them, and moves the cursor in the
-//! same batch. Acting on it (an owner recording a contract under its fence and
+//! the protocol's local store under [`INBOX_PREFIX`], keyed by its position in the inbox, and
+//! moves the cursor in the same batch. Within one generation a scan returns messages in feed
+//! order; across generations a reader orders them with the Dispatch client's
+//! `App::received_order` on the `generation` and `seq` each entry keeps (Dispatch spec 8.3). Acting on it (an owner recording a contract under its fence and
 //! funding, a provider building a contract) belongs to the owner and provider logic that
 //! reads those entries; this crate gives them the rules, in [`crate::kinds`] and
 //! [`crate::record`].
@@ -26,8 +27,10 @@ use crate::record::KeptMessage;
 use crate::scopes::{is_own_root, permissions_for, SwapScope, PROTOCOL};
 
 /// The local key prefix of received messages: `inbox/<generation>/<seq>`, each 20 digits, the
-/// entry's position in the inbox, by which the Dispatch client says a protocol orders what it
-/// keeps. A retry of the same entry reports the same position, so it writes the same key.
+/// entry's position in the inbox. A retry of the same entry reports the same position, so it
+/// writes the same key. Keys sort in feed order within a generation only: a move or a key
+/// change continues the sequence under the next generation, so a reader orders entries of
+/// different generations with `App::received_order` (Dispatch spec 8.3).
 pub const INBOX_PREFIX: &[u8] = b"inbox/";
 
 /// A received message as the receive step keeps it.
@@ -299,6 +302,28 @@ mod tests {
         let rfq = message(Kind::Rfq);
         assert!(protocol
             .check_scopes(&rfq, &app("swap"), &app("swap_provide"))
+            .is_err());
+    }
+
+    #[test]
+    fn test_client_swap_beside_another_protocol_still_needs_its_permissions() {
+        // The exact-union rule doesn't apply beside another protocol's scope, so the
+        // permission rule alone refuses a certificate without `reply.add`.
+        let partial = cert(
+            "w",
+            &["swap", "other"],
+            &[Permission::ClaimsRead, Permission::ClaimsWrite],
+        );
+        assert!(check_certificate(&partial).is_err());
+        let full = cert("w", &["swap", "other"], &permissions_for(&["swap"]));
+        assert_eq!(check_certificate(&full), Ok(()));
+        let protocol = SwapProtocol;
+        let commit = message(Kind::Commit);
+        let desk = app("swap_provide");
+        assert_eq!(protocol.check_scopes(&commit, &full, &desk), Ok(()));
+        assert!(protocol.check_scopes(&commit, &partial, &desk).is_err());
+        assert!(protocol
+            .check_scopes(&message(Kind::Contract), &desk, &partial)
             .is_err());
     }
 

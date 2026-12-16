@@ -18,7 +18,7 @@ use pubky_dispatch_core::enc::hash;
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{json, Map, Value};
 use swap_protocol::client::{Received, INBOX_PREFIX};
-use swap_protocol::kinds::{check_contract, Chained, Commit, Contract, Kind, Quote};
+use swap_protocol::kinds::{check_contract, ChainKind, Chained, Commit, Contract, Kind, Quote};
 use swap_protocol::scopes::permissions_for;
 use swap_protocol::{collection, SwapProtocol};
 
@@ -149,12 +149,14 @@ async fn inbox(app: &App) -> Vec<Received> {
         .collect()
 }
 
-fn chained<T: for<'de> serde::Deserialize<'de>>(received: &Received) -> Chained<T> {
+fn chained<T: ChainKind>(received: &Received) -> Chained<T> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&received.kept.msg)
         .unwrap();
-    Chained::parse(Kind::parse(&received.kind).unwrap(), &bytes).unwrap()
+    let read = Chained::<T>::parse(&bytes).unwrap();
+    assert_eq!(received.kind, T::KIND.as_str());
+    read
 }
 
 #[tokio::test]
@@ -215,6 +217,8 @@ async fn test_flow_first_contact_commit_and_contract() {
     // hash chain included.
     let q = Chained {
         body: serde_json::from_value::<Quote>(quote()).unwrap(),
+        from: provider,
+        to: owner,
         refs: vec![],
         hash: quote_hash,
     };
@@ -522,6 +526,40 @@ mod frames {
         let (bytes, _) = frame(&w.provider, &desk, "desk", owner, Kind::Rfq, vec![], rfq());
         assert!(matches!(
             check_frame(&bytes, &owner, Reader::Provider, START_MS, listed),
+            Err(FrameError::Refused(r)) if r.step == RefusedStep::Scope
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_frame_from_a_certificate_lacking_a_permission_is_refused_its_scope() {
+        // `swap` beside another protocol's scope, without `reply.add`: the frame
+        // authenticates, and step 7 refuses it for the certificate's permissions.
+        let w = World::new();
+        let (owner, provider) = (w.owner.identity().public(), w.provider.identity().public());
+        let keys = w.owner.identity().app_keys("partial");
+        let spec = AppSpec::new(&["swap", "other"])
+            .with_permissions(&[Permission::ClaimsRead, Permission::ClaimsWrite]);
+        let cert = pubky_dispatch_client::testing::issue_cert(
+            w.owner.identity().key(),
+            &keys,
+            &spec,
+            START_MS,
+        )
+        .unwrap();
+        let json = Message::new(
+            Kind::Rfq.as_str(),
+            Sender::of_app(owner, &keys),
+            provider,
+            START_MS,
+            vec![],
+            body(rfq()),
+        )
+        .unwrap()
+        .to_json()
+        .unwrap();
+        let bytes = sign_frame(&keys, &cert, &provider, &json, None).unwrap();
+        assert!(matches!(
+            check_frame(&bytes, &provider, Reader::Provider, START_MS, listed),
             Err(FrameError::Refused(r)) if r.step == RefusedStep::Scope
         ));
     }
