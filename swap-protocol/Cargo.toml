@@ -1,0 +1,26 @@
+[package]
+name = "swap-protocol"
+description = "The `swap` protocol on Pubky Dispatch: messages, records and checks for wallets and swap providers."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+# paykit-ffi builds this crate into Paykit's runtime, so it keeps paykit-rs's MSRV.
+rust-version = "1.91.1"
+
+[dependencies]
+# The Pubky Dispatch revision paykit-rs pins, exactly: paykit-ffi registers this protocol next
+# to Paykit, and a different revision would give it a second, incompatible copy of the
+# `Protocol` traits. Bump it whenever paykit-rs bumps its Dispatch pin.
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb", default-features = false }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# End-to-end tests run on the client's in-process Dispatch (`testing`), as paykit-sdk's do: the
+# harness's service backend links SQLite through sqlx, which clashes with swap-common's own.
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "836f6aa2582ac56bc5db7908b97e4b6f958321cb", default-features = false, features = ["test-support"] }
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+base64 = "0.22"

@@ -1425,8 +1425,7 @@ pub async fn run(config: ProviderConfig) -> Result<()> {
         );
         // The rendezvous task owns every request from here on. Nothing in the DM path below may
         // run: the messenger would sign in on its own the first time it was asked to send.
-        let never: std::convert::Infallible = std::future::pending().await;
-        match never {}
+        return std::future::pending().await;
     }
 
     if let Err(e) = transport.discover_peers().await {
