@@ -39,8 +39,11 @@ btc generatetoaddress 101 "$MINE_ADDR" >/dev/null
 
 echo "Waiting for LND nodes..."
 i=0
-until lncli_a getinfo >/dev/null 2>&1 && lncli_b getinfo >/dev/null 2>&1; do
+# getinfo answers while a node is still starting, so wait until both have synced to the chain.
+synced() { [ "$("$1" getinfo 2>/dev/null | jget synced_to_chain 2>/dev/null)" = "True" ]; }
+until synced lncli_a && synced lncli_b; do
   i=$((i + 1)); [ "$i" -gt 90 ] && { echo "LND not ready"; exit 1; }
+  btc generatetoaddress 1 "$MINE_ADDR" >/dev/null
   sleep 2
 done
 
@@ -69,7 +72,13 @@ until [ "$(lncli_a walletbalance | jget confirmed_balance)" -gt 0 ] 2>/dev/null;
 done
 
 echo "Connecting peers + opening a balanced channel (push half to lnd-b)..."
-lncli_a connect "$PUBKEY_B@$LND_B_HOST:9735" >/dev/null 2>&1 || true
+# Open the channel only once lnd-b is a connected peer: a connect can fail while it starts.
+i=0
+until lncli_a listpeers | grep -q "$PUBKEY_B"; do
+  i=$((i + 1)); [ "$i" -gt 30 ] && { echo "lnd-b never came online as a peer"; exit 1; }
+  lncli_a connect "$PUBKEY_B@$LND_B_HOST:9735" >/dev/null 2>&1 || true
+  sleep 2
+done
 lncli_a openchannel --node_key="$PUBKEY_B" --local_amt=1000000 --push_amt=500000 >/dev/null
 btc generatetoaddress 6 "$MINE_ADDR" >/dev/null
 
