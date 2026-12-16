@@ -8,6 +8,7 @@ members = [
     "lightning",
     "swap-provider",
     "swap-client",
+    "swap-protocol",
 ]
 resolver = "2"
 # Their own workspaces and lockfiles: see their manifests.

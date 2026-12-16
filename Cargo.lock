@@ -3879,6 +3879,61 @@ dependencies = [
 ]
 
 [[package]]
+name = "pubky-dispatch-client"
+version = "0.1.0"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=836f6aa2582ac56bc5db7908b97e4b6f958321cb#836f6aa2582ac56bc5db7908b97e4b6f958321cb"
+dependencies = [
+ "blake3",
+ "bytes",
+ "ed25519-dalek 3.0.0",
+ "getrandom 0.3.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "pubky-dispatch-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "webpki-roots 1.0.8",
+]
+
+[[package]]
+name = "pubky-dispatch-core"
+version = "0.1.0"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=836f6aa2582ac56bc5db7908b97e4b6f958321cb#836f6aa2582ac56bc5db7908b97e4b6f958321cb"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "chacha20poly1305 0.10.1",
+ "chrono",
+ "curve25519-dalek 5.0.0",
+ "ed25519-dalek 3.0.0",
+ "hpke",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
+name = "pubky-dispatch-signer"
+version = "0.1.0"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=836f6aa2582ac56bc5db7908b97e4b6f958321cb#836f6aa2582ac56bc5db7908b97e4b6f958321cb"
+dependencies = [
+ "pubky-dispatch-client",
+ "pubky-dispatch-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+ "zeroize",
+]
+
+[[package]]
 name = "pubky-messenger"
 version = "0.5.0"
 source = "git+https://github.com/coreyphillips/pubky-messenger?rev=9ebe9f95e211549ae240993a15d1b917c9f176b7#9ebe9f95e211549ae240993a15d1b917c9f176b7"
@@ -4972,6 +5027,19 @@ dependencies = [
  "serde_json",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "swap-protocol"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "pubky-dispatch-client",
+ "pubky-dispatch-core",
+ "pubky-dispatch-signer",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
