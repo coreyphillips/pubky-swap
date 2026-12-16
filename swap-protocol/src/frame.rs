@@ -81,19 +81,45 @@ pub enum Reader {
 }
 
 /// A frame that failed a check (swap spec Section 4.2).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum FrameError {
     /// Steps 0 to 5: the request isn't authenticated. A provider answers an HTTP error
     /// (`400`, `401` or `413`) or closes the stream, and signs nothing about it.
     Unauthenticated(String),
-    /// Steps 6 to 8: authenticated, and refused for its standing, scope or body.
-    Refused(String),
+    /// Steps 6 to 8: authenticated, and refused. The provider answers it with a signed
+    /// `swap.refusal` to the sender, its `refs[0]` the frame's hash.
+    Refused(Box<Refused>),
+}
+
+/// The step an authenticated frame failed (swap spec Section 4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusedStep {
+    /// Step 6: the certificate's standing, including a Dispatch copy the reader couldn't
+    /// read, which a provider answers `identity_unconfirmed`.
+    Standing,
+    /// Step 7: the sending scope or the certificate's permissions.
+    Scope,
+    /// Step 8: the body.
+    Body,
+}
+
+/// An authenticated frame that was refused, with what answering it needs.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    /// The authenticated frame: its message names the sender, and
+    /// [`AuthenticatedFrame::hash`] is the `refs[0]` of the answer.
+    pub frame: AuthenticatedFrame,
+    /// The step that failed.
+    pub step: RefusedStep,
+    /// The rule it broke.
+    pub rule: String,
 }
 
 impl std::fmt::Display for FrameError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            FrameError::Unauthenticated(rule) | FrameError::Refused(rule) => f.write_str(rule),
+            FrameError::Unauthenticated(rule) => f.write_str(rule),
+            FrameError::Refused(refused) => f.write_str(&refused.rule),
         }
     }
 }
@@ -128,12 +154,37 @@ impl CheckedFrame {
     }
 }
 
+/// A frame that passed steps 0 to 5 only (swap spec Section 4.2): authenticated, and not yet
+/// checked for standing, scope or body. [`AuthenticatedFrame::admit`] finishes the check.
+#[derive(Clone, Debug)]
+pub struct AuthenticatedFrame(CheckedFrame);
+
+impl AuthenticatedFrame {
+    /// The message.
+    pub fn message(&self) -> &Message {
+        &self.0.message
+    }
+
+    /// The sender app's certificate, verified.
+    pub fn cert(&self) -> &AppCert {
+        &self.0.cert
+    }
+
+    /// The message's kind.
+    pub fn kind(&self) -> Kind {
+        self.0.kind
+    }
+
+    /// The message's hash (Dispatch wire 1.5), as `refs` names it.
+    pub fn hash(&self) -> [u8; 32] {
+        self.0.hash()
+    }
+}
+
 /// Check a frame as `reader`, the reader's own identity being `own`, at `now_ms`, stopping at
-/// the first failure (swap spec Section 4.2). `standing` is step 6: it reads the sender's
-/// `identity.json` as Dispatch spec 4.3 says, at most 10 minutes old, and passes when the
-/// certificate is listed for the app or is an earlier certificate of a listed app whose
-/// renewal is open. A provider that can't read the owner's Dispatch copy fails it, and
-/// answers `identity_unconfirmed`.
+/// the first failure (swap spec Section 4.2): [`authenticate_frame`], then
+/// [`AuthenticatedFrame::admit`] with what `standing` returns for step 6. A reader that reads
+/// `identity.json` asynchronously calls the two itself.
 ///
 /// # Errors
 ///
@@ -145,6 +196,23 @@ pub fn check_frame(
     now_ms: u64,
     standing: impl FnOnce(&Message, &AppCert) -> Result<(), String>,
 ) -> Result<CheckedFrame, FrameError> {
+    let frame = authenticate_frame(bytes, own, reader, now_ms)?;
+    let standing = standing(frame.message(), frame.cert());
+    frame.admit(standing)
+}
+
+/// Steps 0 to 5 of a frame's check (swap spec Section 4.2): it is authenticated, from the
+/// app its certificate names, to `own`, and of a kind the quote endpoint carries to `reader`.
+///
+/// # Errors
+///
+/// [`FrameError::Unauthenticated`] naming the step that failed.
+pub fn authenticate_frame(
+    bytes: &[u8],
+    own: &[u8; 32],
+    reader: Reader,
+    now_ms: u64,
+) -> Result<AuthenticatedFrame, FrameError> {
     // Step 0.
     if bytes.len() > MAX_FRAME {
         return unauth("a frame is over 12,288 bytes");
@@ -201,24 +269,51 @@ pub fn check_frame(
         }
         _ => return unauth("a kind the quote endpoint doesn't carry to this reader"),
     };
-    // Step 6.
-    standing(&message, &cert)
-        .map_err(|rule| FrameError::Refused(format!("swap spec Section 4.2 step 6: {rule}")))?;
-    // Step 7.
-    if !cert.holds_scope(kind.sender().name()) {
-        return Err(FrameError::Refused(
-            "swap spec Section 4.2: the certificate lacks the sending scope".into(),
-        ));
-    }
-    check_certificate(&cert).map_err(FrameError::Refused)?;
-    // Step 8.
-    kinds::check_body(kind, &message.body, message_json.len())
-        .map_err(|e| FrameError::Refused(e.to_string()))?;
-    Ok(CheckedFrame {
+    Ok(AuthenticatedFrame(CheckedFrame {
         message,
         kind,
         message_json,
         cert,
         invite: doc.invite,
-    })
+    }))
+}
+
+impl AuthenticatedFrame {
+    /// Steps 6 to 8 of an authenticated frame's check (swap spec Section 4.2). `standing` is
+    /// step 6's result: the reader read the sender's `identity.json` as Dispatch spec 4.3
+    /// says, at most 10 minutes old, and the certificate is listed for the app or is an
+    /// earlier certificate of a listed app whose renewal is open. A provider that couldn't
+    /// read the owner's Dispatch copy passes an error, and answers `identity_unconfirmed`.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameError::Refused`] with the frame and the step that failed.
+    pub fn admit(self, standing: Result<(), String>) -> Result<CheckedFrame, FrameError> {
+        let refuse = |frame: AuthenticatedFrame, step, rule: String| {
+            Err(FrameError::Refused(Box::new(Refused { frame, step, rule })))
+        };
+        if let Err(rule) = standing {
+            return refuse(
+                self,
+                RefusedStep::Standing,
+                format!("swap spec Section 4.2 step 6: {rule}"),
+            );
+        }
+        let checked = &self.0;
+        if !checked.cert.holds_scope(checked.kind.sender().name()) {
+            let rule = "swap spec Section 4.2: the certificate lacks the sending scope".into();
+            return refuse(self, RefusedStep::Scope, rule);
+        }
+        if let Err(rule) = check_certificate(&checked.cert) {
+            return refuse(self, RefusedStep::Scope, rule);
+        }
+        if let Err(e) = kinds::check_body(
+            checked.kind,
+            &checked.message.body,
+            checked.message_json.len(),
+        ) {
+            return refuse(self, RefusedStep::Body, e.to_string());
+        }
+        Ok(self.0)
+    }
 }

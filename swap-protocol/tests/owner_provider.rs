@@ -18,7 +18,7 @@ use pubky_dispatch_core::enc::hash;
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{json, Map, Value};
 use swap_protocol::client::{Received, INBOX_PREFIX};
-use swap_protocol::kinds::{Commit, Contract, Kind, Quote};
+use swap_protocol::kinds::{check_contract, Chained, Commit, Contract, Kind, Quote};
 use swap_protocol::scopes::permissions_for;
 use swap_protocol::{collection, SwapProtocol};
 
@@ -149,13 +149,12 @@ async fn inbox(app: &App) -> Vec<Received> {
         .collect()
 }
 
-fn kept_body(received: &Received) -> Map<String, Value> {
+fn chained<T: for<'de> serde::Deserialize<'de>>(received: &Received) -> Chained<T> {
     use base64::Engine;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(&received.kept.msg)
         .unwrap();
-    let msg: Value = serde_json::from_slice(&bytes).unwrap();
-    body(msg["body"].clone())
+    Chained::parse(Kind::parse(&received.kind).unwrap(), &bytes).unwrap()
 }
 
 #[tokio::test]
@@ -197,7 +196,7 @@ async fn test_flow_first_contact_commit_and_contract() {
         app_id: wallet.cert().body().app_id,
     };
     assert_eq!(got[0].kept.app_id, sender.app_id_text());
-    let kept_commit: Commit = serde_json::from_value(Value::Object(kept_body(&got[0]))).unwrap();
+    let kept_commit: Chained<Commit> = chained(&got[0]);
 
     // The contract answers the commit; the owner's reply grant admits it.
     let mut message = OutgoingMessage::new(owner, Kind::Contract.as_str(), body(contract()));
@@ -212,11 +211,25 @@ async fn test_flow_first_contact_commit_and_contract() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].kind, "swap.contract");
 
-    // The kept contract passes the contract checks against the commit and the quote.
-    let kept_contract: Contract =
-        serde_json::from_value(Value::Object(kept_body(&got[0]))).unwrap();
-    let q: Quote = serde_json::from_value(quote()).unwrap();
-    assert_eq!(kept_contract.check_against(&kept_commit, &q), Ok(()));
+    // The kept contract passes the contract checks against the commit and the quote, its
+    // hash chain included.
+    let q = Chained {
+        body: serde_json::from_value::<Quote>(quote()).unwrap(),
+        refs: vec![],
+        hash: quote_hash,
+    };
+    let kept_contract: Chained<Contract> = chained(&got[0]);
+    assert_eq!(check_contract(&kept_contract, &kept_commit, &q), Ok(()));
+
+    // A contract that answers some other commit fails them, though its fields fit.
+    let mut message = OutgoingMessage::new(owner, Kind::Contract.as_str(), body(contract()));
+    message.refs = vec![[9; 32]];
+    send(&mut desk, message).await;
+    wallet.receive(None).await.unwrap();
+    let got = inbox(&wallet).await;
+    assert_eq!(got.len(), 2);
+    let other: Chained<Contract> = chained(&got[1]);
+    assert!(check_contract(&other, &kept_commit, &q).is_err());
 }
 
 #[tokio::test]
@@ -277,7 +290,9 @@ async fn test_flow_app_with_extra_permissions_cannot_join() {
 
 mod frames {
     use pubky_dispatch_core::message::{Message, Sender};
-    use swap_protocol::frame::{check_frame, sign_frame, FrameError, Reader, MAX_FRAME};
+    use swap_protocol::frame::{
+        check_frame, sign_frame, FrameError, Reader, RefusedStep, MAX_FRAME,
+    };
 
     use super::*;
 
@@ -460,7 +475,7 @@ mod frames {
         let w = World::new();
         let wallet = w.owner_app().await;
         let provider = w.provider.identity().public();
-        let (bytes, _) = frame(
+        let (bytes, rfq_hash) = frame(
             &w.owner,
             &wallet,
             "wallet",
@@ -471,10 +486,17 @@ mod frames {
         );
         let unlisted =
             |_: &Message, _: &pubky_dispatch_core::records::AppCert| Err("not listed".to_owned());
-        assert!(matches!(
-            check_frame(&bytes, &provider, Reader::Provider, START_MS, unlisted),
-            Err(FrameError::Refused(_))
-        ));
+        let Err(FrameError::Refused(refused)) =
+            check_frame(&bytes, &provider, Reader::Provider, START_MS, unlisted)
+        else {
+            panic!("an unlisted certificate is refused");
+        };
+        assert_eq!(refused.step, RefusedStep::Standing);
+        assert_eq!(refused.frame.hash(), rfq_hash);
+        assert_eq!(
+            refused.frame.message().from.identity,
+            w.owner.identity().public()
+        );
         let mut wrong = rfq();
         wrong["dir"] = json!("submarine");
         let (bytes, _) = frame(
@@ -488,7 +510,19 @@ mod frames {
         );
         assert!(matches!(
             check_frame(&bytes, &provider, Reader::Provider, START_MS, listed),
-            Err(FrameError::Refused(_))
+            Err(FrameError::Refused(r)) if r.step == RefusedStep::Body
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_frame_rfq_from_a_provider_app_is_refused_its_scope() {
+        let w = World::new();
+        let desk = w.provider_app().await;
+        let owner = w.owner.identity().public();
+        let (bytes, _) = frame(&w.provider, &desk, "desk", owner, Kind::Rfq, vec![], rfq());
+        assert!(matches!(
+            check_frame(&bytes, &owner, Reader::Provider, START_MS, listed),
+            Err(FrameError::Refused(r)) if r.step == RefusedStep::Scope
         ));
     }
 

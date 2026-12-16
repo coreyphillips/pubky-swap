@@ -2,8 +2,9 @@
 //! kinds an app accepts, the `swap.swaps` collection, and the receive step.
 //!
 //! The receive step keeps each verified message, as swap spec Section 6 keeps messages, in
-//! the protocol's local store under [`INBOX_PREFIX`], in acceptance order, and moves the
-//! cursor in the same batch. Acting on it (an owner recording a contract under its fence and
+//! the protocol's local store under [`INBOX_PREFIX`], keyed by its position in the inbox so a
+//! scan returns messages in the order the inbox accepted them, and moves the cursor in the
+//! same batch. Acting on it (an owner recording a contract under its fence and
 //! funding, a provider building a contract) belongs to the owner and provider logic that
 //! reads those entries; this crate gives them the rules, in [`crate::kinds`] and
 //! [`crate::record`].
@@ -24,9 +25,9 @@ use crate::kinds::{self, Kind};
 use crate::record::KeptMessage;
 use crate::scopes::{is_own_root, permissions_for, SwapScope, PROTOCOL};
 
-/// The local key prefix of received messages:
-/// `inbox/<accepted_at_ms, 20 digits>/<sender identity, base64url>/<msg_id>`, so messages from
-/// two senders never share a key (Dispatch spec 11 deduplicates by sender and `msg_id`).
+/// The local key prefix of received messages: `inbox/<generation>/<seq>`, each 20 digits, the
+/// entry's position in the inbox, by which the Dispatch client says a protocol orders what it
+/// keeps. A retry of the same entry reports the same position, so it writes the same key.
 pub const INBOX_PREFIX: &[u8] = b"inbox/";
 
 /// A received message as the receive step keeps it.
@@ -38,6 +39,10 @@ pub struct Received {
     pub sender: String,
     /// The message as swap spec Section 6 keeps it.
     pub kept: KeptMessage,
+    /// The inbox generation it was read at.
+    pub generation: u64,
+    /// Its `seq` in that generation.
+    pub seq: u64,
 }
 
 /// Check a certificate's permissions against its swap scopes (swap spec Section 2): it holds
@@ -178,6 +183,8 @@ impl Protocol for SwapProtocol {
                 cert,
                 accepted_at: Some(rfc3339(message.accepted_at_ms)),
             },
+            generation: message.generation,
+            seq: message.seq,
         };
         let Ok(value) = serde_json::to_vec(&received) else {
             return Outcome::Drop {
@@ -186,13 +193,7 @@ impl Protocol for SwapProtocol {
         };
         let key = [
             INBOX_PREFIX,
-            format!(
-                "{:020}/{}/{}",
-                message.accepted_at_ms,
-                b64(&message.sender),
-                message.message.msg_id
-            )
-            .as_bytes(),
+            format!("{:020}/{:020}", message.generation, message.seq).as_bytes(),
         ]
         .concat();
         match cx.local(LocalWrite::Put { key, value }) {
@@ -221,5 +222,93 @@ impl Protocol for SwapProtocol {
     /// `swap.swaps` (swap spec Section 6).
     fn collections(&self) -> Vec<Collection> {
         vec![collection::collection()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Fixed test state, where a failure is a test failure.
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use pubky_dispatch_client::testing::{issue_cert, AppSpec, Seeds, TestIdentity, START_MS};
+    use pubky_dispatch_core::message::Sender;
+    use pubky_dispatch_core::scopes::Permission;
+
+    use super::*;
+
+    fn cert(app: &str, scopes: &[&str], permissions: &[Permission]) -> AppCert {
+        let identity = TestIdentity::new(&Seeds::default(), "owner");
+        let keys = identity.app_keys(app);
+        let spec = AppSpec::new(scopes).with_permissions(permissions);
+        issue_cert(identity.key(), &keys, &spec, START_MS).unwrap()
+    }
+
+    fn app(scope: &str) -> AppCert {
+        cert(scope, &[scope], &permissions_for(&[scope]))
+    }
+
+    fn message(kind: Kind) -> Message {
+        let sender = Sender {
+            identity: [3; 32],
+            app_id: [4; 16],
+        };
+        Message::new(
+            kind.as_str(),
+            sender,
+            [5; 32],
+            START_MS,
+            vec![[1; 32]],
+            Map::new(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn test_client_certificate_permission_rule() {
+        assert_eq!(check_certificate(&app("swap")), Ok(()));
+        assert_eq!(check_certificate(&app("swap_provide")), Ok(()));
+        let without_reply = cert(
+            "w",
+            &["swap"],
+            &[Permission::ClaimsRead, Permission::ClaimsWrite],
+        );
+        assert!(check_certificate(&without_reply).is_err());
+        let extra = cert("w", &["swap"], &Permission::ALL);
+        assert!(check_certificate(&extra).is_err());
+        let undefined = cert("w", &["swap", "swap_x"], &permissions_for(&["swap"]));
+        assert!(check_certificate(&undefined).is_err());
+    }
+
+    #[test]
+    fn test_client_kinds_go_only_between_their_scopes() {
+        let protocol = SwapProtocol;
+        for kind in Kind::ALL.into_iter().filter(|k| k.on_dispatch()) {
+            let (sender, recipient) = (app(kind.sender().name()), app(kind.recipient().name()));
+            assert_eq!(
+                protocol.check_scopes(&message(kind), &sender, &recipient),
+                Ok(())
+            );
+            assert!(protocol
+                .check_scopes(&message(kind), &recipient, &sender)
+                .is_err());
+        }
+        let contract = message(Kind::Contract);
+        assert!(protocol
+            .check_scopes(&contract, &app("swap"), &app("swap"))
+            .is_err());
+        let rfq = message(Kind::Rfq);
+        assert!(protocol
+            .check_scopes(&rfq, &app("swap"), &app("swap_provide"))
+            .is_err());
+    }
+
+    #[test]
+    fn test_client_member_for_needs_swap_provide() {
+        let member = Map::from_iter([("endpoint".to_owned(), Value::from("https://desk"))]);
+        let ask = RecordExpiry::Never;
+        let (kept, _) = SwapProtocol.member_for(Some(&member), ask, &app("swap_provide"));
+        assert_eq!(kept, Some(member.clone()));
+        let (dropped, _) = SwapProtocol.member_for(Some(&member), ask, &app("swap"));
+        assert_eq!(dropped, None);
     }
 }

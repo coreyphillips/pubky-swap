@@ -5,9 +5,10 @@
 //! whether anything was or can be funded are set once or, once `true`, never change.
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use pubky_dispatch_core::enc::{unb64, unb64_array};
+use pubky_dispatch_core::enc::{app_id_decode, b64, hash, unb64, unb64_array};
+use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::time::parse_rfc3339;
 
@@ -33,17 +34,27 @@ pub struct KeptMessage {
 
 impl KeptMessage {
     /// Check the kept form's shape (swap spec Section 6, Kept messages): an App ID, a
-    /// 64-byte signature and message bytes in base64url, and a certificate in the Dispatch's
-    /// carrying form. Verifying it is the reader's, historically.
+    /// 64-byte signature in base64url, a strict JSON message from that app in base64url, a
+    /// certificate in the Dispatch's carrying form with base64url parts, and an acceptance time
+    /// in the Dispatch's format. Verifying it is the reader's, historically.
     ///
     /// # Errors
     ///
     /// The rule it breaks.
     pub fn check(&self) -> Result<(), String> {
-        let shaped = !self.app_id.is_empty()
+        let app_id = app_id_decode(&self.app_id).ok();
+        let message = unb64(&self.msg)
+            .ok()
+            .and_then(|m| Message::parse(&m, &[]).ok());
+        let cert = serde_json::from_value::<SignedDoc>(self.cert.clone()).ok();
+        let shaped = app_id.is_some()
+            && message.is_some_and(|m| Some(m.from.app_id) == app_id)
             && unb64_array::<64>(&self.sig).is_ok()
-            && unb64(&self.msg).is_ok_and(|m| !m.is_empty())
-            && serde_json::from_value::<SignedDoc>(self.cert.clone()).is_ok();
+            && cert.is_some_and(|c| c.body_bytes().is_ok() && c.sig_bytes().is_ok())
+            && self
+                .accepted_at
+                .as_deref()
+                .is_none_or(|at| parse_rfc3339(at).is_ok());
         if shaped {
             Ok(())
         } else {
@@ -109,7 +120,9 @@ pub struct PaykitLink {
 }
 
 /// What a compacted record keeps of the members compaction removes (swap spec Section 6,
-/// Final, then compacted): their hashes, and what a late lockup still needs.
+/// Final, then compacted): their hashes, and what a late lockup still needs. Each hash is
+/// base64url of the Dispatch hash of the exact bytes: the quote frame's, and each kept
+/// message's JSON bytes (`msg`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Compacted {
     /// The quote frame's hash.
@@ -177,7 +190,7 @@ pub struct SwapRecord {
     /// The commit's `owner_ref`.
     pub owner_ref: String,
     /// Transactions seen.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub observed: Observed,
     /// Set by compaction.
     #[serde(default)]
@@ -189,22 +202,22 @@ pub struct SwapRecord {
     #[serde(default)]
     pub refusal: Option<KeptRefusal>,
     /// The owner may have funded the swap.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub funding_started: bool,
     /// The funder stopped before funding, or past the timeout nothing can fund it any more.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub unfunded: bool,
     /// Set with `unfunded` past the timeout: nothing can pay the payee any more.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub timed_out: bool,
     /// A reverse swap's Lightning payment failed back.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub failed_back: bool,
     /// The user confirmed a swap uploaded after a provider loss never ran.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub user_resolved: bool,
     /// The record was filled from an upload after a provider loss.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nullable")]
     pub uploaded: bool,
     /// The Paykit attempt the swap pays.
     #[serde(default)]
@@ -212,6 +225,20 @@ pub struct SwapRecord {
     /// When the swap became final.
     #[serde(default)]
     pub final_at: Option<String>,
+    /// Members this version doesn't know, kept as read so a write never drops what a later
+    /// version added.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A member whose `null` reads as its default, as a missing optional member does (Dispatch
+/// wire 1.1).
+fn nullable<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Option::unwrap_or_default)
 }
 
 impl SwapRecord {
@@ -244,6 +271,21 @@ impl SwapRecord {
             Dir::Submarine => self.observed.funding_txid.is_some(),
         }
     }
+}
+
+/// A compacted hash: base64url of the Dispatch hash (Dispatch wire 1.5) of the exact bytes.
+fn hash_text(bytes: &[u8]) -> String {
+    b64(&hash(bytes))
+}
+
+/// The compacted hash of a quote frame, from its base64url text.
+fn frame_hash(frame: &str) -> Option<String> {
+    unb64(frame).ok().map(|bytes| hash_text(&bytes))
+}
+
+/// The compacted hash of a kept message: its message JSON bytes.
+fn kept_hash(kept: &KeptMessage) -> Option<String> {
+    unb64(&kept.msg).ok().map(|bytes| hash_text(&bytes))
 }
 
 /// A merge that would change a member set once. The app doesn't apply the write: it stops
@@ -289,14 +331,17 @@ fn same<T: PartialEq>(member: &'static str, stored: &T, mine: &T) -> Result<(), 
 /// - the set-once members keep their value, and a change to one is a [`SetOnceConflict`];
 ///   compaction alone removes `quote`, `commit`, `contract` and `refusal`, so a compacted side
 ///   makes the result compacted;
-/// - a full side merged with a compacted one must not hold a contract or refusal the
-///   compaction says was never recorded, and a record without a contract that holds
-///   `user_resolved` is never compacted;
+/// - a full side merged with a compacted one must hold the messages the compaction hashed
+///   (a message whose bytes don't decode matches nothing), save that another device's
+///   refusal beside a stored compaction gives way to the stored one; a record without a
+///   contract that holds `user_resolved` is never compacted;
 /// - `refusal`, once set, keeps the stored one, and counts only while no contract is
 ///   recorded, so one arriving after the contract is not added; `final_at` keeps the stored
-///   one;
+///   one only, and the app sets it again once it re-reads the merged record;
 /// - `funding_started`, `uploaded`, `unfunded`, `failed_back` and `user_resolved`, once
-///   `true`, stay `true`; `timed_out` too, but never joins an `unfunded` set without it;
+///   `true`, stay `true`; `timed_out` too, but never joins an `unfunded` set without it, and
+///   the post-timeout `unfunded` and `timed_out` pair is dropped over a recorded funding txid;
+/// - members this version doesn't know are kept, the stored value first;
 /// - `state` and `detail` come from the later `state_at`;
 /// - each txid in `observed` is kept once seen, the stored one first; a replaced transaction
 ///   giving way to the one that confirmed is the caller's, which knows the chain; `preimage`
@@ -313,13 +358,44 @@ pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOn
     same("owner_ref", &stored.owner_ref, &mine.owner_ref)?;
     let compacted = once("compacted", &stored.compacted, &mine.compacted)?;
     let (quote, commit, contract, refusal) = if let Some(c) = &compacted {
-        for side in [stored, mine] {
-            if side.contract.is_some() && c.contract.is_none() {
+        // A full side's messages must be the ones the compaction hashed: a different one is
+        // a change to a set-once member.
+        // A message whose bytes don't decode matches nothing.
+        let hashed = |h: Option<String>, want: Option<&String>| h.is_some() && h.as_ref() == want;
+        for (losing, side) in [(false, stored), (stored.compacted.is_some(), mine)] {
+            if side
+                .quote
+                .as_deref()
+                .is_some_and(|q| !hashed(frame_hash(q), Some(&c.quote)))
+            {
+                return Err(SetOnceConflict("quote"));
+            }
+            if side
+                .commit
+                .as_ref()
+                .is_some_and(|k| !hashed(kept_hash(k), Some(&c.commit)))
+            {
+                return Err(SetOnceConflict("commit"));
+            }
+            if side
+                .contract
+                .as_ref()
+                .is_some_and(|k| !hashed(kept_hash(k), c.contract.as_ref()))
+            {
                 return Err(SetOnceConflict("contract"));
             }
-            // A refusal counts only while no contract is recorded.
-            if side.refusal.is_some() && c.refusal.is_none() && c.contract.is_none() {
-                return Err(SetOnceConflict("refusal"));
+            // A refusal counts only while no contract is recorded, and the stored one wins:
+            // another device's refusal beside a stored compaction is a conflict only when the
+            // compaction keeps none.
+            if let Some(r) = side.refusal.as_ref().filter(|_| c.contract.is_none()) {
+                let kept = if losing {
+                    c.refusal.is_some()
+                } else {
+                    hashed(kept_hash(&r.message), c.refusal.as_ref())
+                };
+                if !kept {
+                    return Err(SetOnceConflict("refusal"));
+                }
             }
         }
         if (stored.user_resolved || mine.user_resolved) && c.contract.is_none() {
@@ -347,6 +423,12 @@ pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOn
         (stored.state, stored.detail, stored.state_at.clone())
     };
     let unfunded_alone = |r: &SwapRecord| r.unfunded && !r.timed_out;
+    // The post-timeout `unfunded` and `timed_out` pair is written only on a record with no
+    // funding txid recorded (swap spec Section 6, Final): merged over one, it is dropped.
+    let late_pair = !stored.unfunded
+        && mine.unfunded
+        && mine.timed_out
+        && stored.observed.funding_txid.is_some();
     Ok(SwapRecord {
         v: stored.v,
         provider: stored.provider.clone(),
@@ -383,20 +465,27 @@ pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOn
         preimage: once("preimage", &stored.preimage, &mine.preimage)?,
         refusal,
         funding_started: stored.funding_started || mine.funding_started,
-        unfunded: stored.unfunded || mine.unfunded,
+        unfunded: stored.unfunded || (mine.unfunded && !late_pair),
         // Once true, `timed_out` stays; it joins only a stored record whose `unfunded`, if
         // set, was set with it.
-        timed_out: stored.timed_out || (mine.timed_out && !unfunded_alone(stored)),
+        timed_out: stored.timed_out || (mine.timed_out && !unfunded_alone(stored) && !late_pair),
         failed_back: stored.failed_back || mine.failed_back,
         user_resolved: stored.user_resolved || mine.user_resolved,
         uploaded: stored.uploaded || mine.uploaded,
         paykit: once("paykit", &stored.paykit, &mine.paykit)?,
-        final_at: stored.final_at.clone().or_else(|| mine.final_at.clone()),
+        // The app sets `final_at` again once it re-reads the merged record and every condition
+        // holds; a losing write's `final_at` may rest on a record the merge has changed.
+        final_at: stored.final_at.clone(),
+        extra: {
+            let mut extra = mine.extra.clone();
+            extra.extend(stored.extra.clone());
+            extra
+        },
     })
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::json;
 
     use super::*;
@@ -405,37 +494,69 @@ mod tests {
         KeptMessage {
             app_id: "app".into(),
             sig: tag.into(),
-            msg: tag.into(),
+            msg: b64(tag.as_bytes()),
             cert: json!({}),
             accepted_at: None,
         }
     }
 
+    pub(crate) fn real_kept() -> KeptMessage {
+        use pubky_dispatch_core::message::Sender;
+        let sender = Sender {
+            identity: [3; 32],
+            app_id: [4; 16],
+        };
+        let message = Message::new(
+            "swap.commit",
+            sender,
+            [5; 32],
+            1_700_000_000_000,
+            vec![],
+            Map::new(),
+        )
+        .and_then(|m| m.to_json())
+        .expect("message");
+        KeptMessage {
+            app_id: sender.app_id_text(),
+            sig: b64(&[1; 64]),
+            msg: b64(&message),
+            cert: json!({"body": "e30", "sig": b64(&[2; 64])}),
+            accepted_at: Some("2026-12-11T12:00:00.000Z".into()),
+        }
+    }
+
     fn base() -> SwapRecord {
         serde_json::from_value(json!({
-            "v": 1, "provider": "pk", "dir": "reverse", "quote_id": "q", "quote": "frame",
+            "v": 1, "provider": "pk", "dir": "reverse", "quote_id": "q", "quote": "ZnJhbWU",
             "quote_checked_at": "2026-12-11T11:58:00.000Z", "owner_ref": "bitkit-swap-v4:x",
-            "commit": {"app_id": "app", "sig": "s", "msg": "m", "cert": {}, "accepted_at": null}
+            "commit": {"app_id": "app", "sig": "s", "msg": "bQ", "cert": {}, "accepted_at": null}
         }))
         .expect("fixture parses")
     }
 
     #[test]
     fn test_record_kept_message_shape() {
-        let good = KeptMessage {
-            app_id: "app".into(),
-            sig: pubky_dispatch_core::enc::b64(&[1; 64]),
-            msg: pubky_dispatch_core::enc::b64(b"{}"),
-            cert: json!({"body": "e30", "sig": "AA"}),
-            accepted_at: None,
-        };
+        let good = real_kept();
         assert_eq!(good.check(), Ok(()));
         let mut short_sig = good.clone();
         short_sig.sig = "AA".into();
         assert!(short_sig.check().is_err());
-        let mut no_cert = good;
+        let mut no_cert = good.clone();
         no_cert.cert = json!({});
         assert!(no_cert.check().is_err());
+        let mut bad_cert = good.clone();
+        bad_cert.cert = json!({"body": "e30", "sig": "not*base64"});
+        assert!(bad_cert.check().is_err());
+        let mut bad_time = good.clone();
+        bad_time.accepted_at = Some("yesterday".into());
+        assert!(bad_time.check().is_err());
+        let mut other_app = good;
+        other_app.app_id = pubky_dispatch_core::message::Sender {
+            identity: [3; 32],
+            app_id: [7; 16],
+        }
+        .app_id_text();
+        assert!(other_app.check().is_err());
     }
 
     #[test]
@@ -558,27 +679,19 @@ mod tests {
         let mut stored = base();
         stored.quote = None;
         stored.commit = None;
-        stored.compacted = Some(Compacted {
-            quote: "hq".into(),
-            commit: "hc".into(),
-            contract: Some("hk".into()),
-            refusal: None,
-            valid_until: 1,
-            amount_sat: Sats(1),
-            payment_hash: "ph".into(),
-            provider_pubkey: None,
-            lock: None,
-        });
+        stored.compacted = Some(compacted(Some(&kept("k"))));
         let merged = merge(&stored, &base()).expect("merges");
         assert!(merged.quote.is_none() && merged.commit.is_none());
         assert!(merged.holds_contract());
     }
 
-    fn compacted(contract: Option<&str>) -> Compacted {
+    /// A compaction of `base()`, holding `contract`'s hash.
+    fn compacted(contract: Option<&KeptMessage>) -> Compacted {
+        let b = base();
         Compacted {
-            quote: "hq".into(),
-            commit: "hc".into(),
-            contract: contract.map(str::to_owned),
+            quote: frame_hash(b.quote.as_deref().expect("quote")).expect("hash"),
+            commit: kept_hash(b.commit.as_ref().expect("commit")).expect("hash"),
+            contract: contract.and_then(kept_hash),
             refusal: None,
             valid_until: 1,
             amount_sat: Sats(1),
@@ -611,13 +724,138 @@ mod tests {
         let mut stored = base();
         stored.quote = None;
         stored.commit = None;
-        stored.compacted = Some(compacted(Some("hk")));
+        stored.compacted = Some(compacted(Some(&kept("c"))));
         let mut mine = base();
         mine.refusal = Some(KeptRefusal {
             message: kept("r"),
             request: None,
         });
         assert!(merge(&stored, &mine).is_ok());
+    }
+
+    #[test]
+    fn test_record_merge_takes_a_compaction_of_the_same_messages() {
+        let mut stored = base();
+        stored.contract = Some(kept("c"));
+        let mut mine = base();
+        mine.quote = None;
+        mine.commit = None;
+        mine.compacted = Some(compacted(Some(&kept("c"))));
+        assert!(merge(&stored, &mine).is_ok());
+        assert!(merge(&mine, &stored).is_ok());
+    }
+
+    #[test]
+    fn test_record_merge_refuses_a_compaction_of_other_messages() {
+        let mut stored = base();
+        stored.contract = Some(kept("c"));
+        let mut mine = base();
+        mine.compacted = Some(compacted(Some(&kept("other"))));
+        assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("contract")));
+        assert_eq!(merge(&mine, &stored), Err(SetOnceConflict("contract")));
+        let mut other_quote = compacted(Some(&kept("c")));
+        other_quote.quote = "AAAA".into();
+        mine.compacted = Some(other_quote);
+        assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("quote")));
+    }
+
+    #[test]
+    fn test_record_merge_refuses_an_undecodable_message_beside_a_compaction() {
+        let mut stored = base();
+        let mut broken = kept("c");
+        broken.msg = "not*base64".into();
+        stored.contract = Some(broken);
+        let mut mine = base();
+        mine.compacted = Some(compacted(None));
+        assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("contract")));
+    }
+
+    #[test]
+    fn test_record_merge_keeps_a_stored_compacted_refusal_over_another() {
+        let refusal = |tag| KeptRefusal {
+            message: kept(tag),
+            request: None,
+        };
+        let mut stored = base();
+        stored.quote = None;
+        stored.commit = None;
+        let mut c = compacted(None);
+        c.refusal = kept_hash(&kept("r1"));
+        stored.compacted = Some(c);
+        let mut mine = base();
+        mine.refusal = Some(refusal("r2"));
+        assert!(merge(&stored, &mine).is_ok());
+        // A stored full refusal the incoming compaction doesn't hold would be lost.
+        let mut full = base();
+        full.refusal = Some(refusal("r2"));
+        let mut incoming = base();
+        let mut c = compacted(None);
+        c.refusal = kept_hash(&kept("r1"));
+        incoming.compacted = Some(c);
+        assert_eq!(merge(&full, &incoming), Err(SetOnceConflict("refusal")));
+        // Beside a stored compaction that keeps no refusal, another device's would be lost.
+        stored.compacted = Some(compacted(None));
+        assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("refusal")));
+    }
+
+    #[test]
+    fn test_record_merge_keeps_only_the_stored_final_at() {
+        let mut stored = base();
+        stored.contract = Some(kept("c"));
+        stored.funding_started = true;
+        let mut mine = base();
+        mine.refusal = Some(KeptRefusal {
+            message: kept("r"),
+            request: None,
+        });
+        mine.final_at = Some("2026-12-11T12:00:00.000Z".into());
+        let merged = merge(&stored, &mine).expect("merges");
+        assert_eq!((merged.refusal, merged.final_at), (None, None));
+        stored.final_at = Some("2026-12-10T12:00:00.000Z".into());
+        assert_eq!(
+            merge(&stored, &base()).map(|r| r.final_at),
+            Ok(stored.final_at.clone())
+        );
+    }
+
+    #[test]
+    fn test_record_merge_drops_the_timeout_pair_over_a_funding_txid() {
+        let mut stored = base();
+        stored.observed.funding_txid = Some("tx".into());
+        let mut mine = base();
+        mine.unfunded = true;
+        mine.timed_out = true;
+        let merged = merge(&stored, &mine).expect("merges");
+        assert!(!merged.unfunded && !merged.timed_out);
+        let merged = merge(&base(), &mine).expect("merges");
+        assert!(merged.unfunded && merged.timed_out);
+    }
+
+    #[test]
+    fn test_record_keeps_members_it_does_not_know() {
+        let mut v = serde_json::to_value(base()).expect("serializes");
+        v["later"] = json!({"x": true});
+        let read: SwapRecord = serde_json::from_value(v).expect("parses");
+        let merged = merge(&read, &base()).expect("merges");
+        assert_eq!(
+            serde_json::to_value(&merged).expect("serializes")["later"],
+            json!({"x": true})
+        );
+        let merged = merge(&base(), &read).expect("merges");
+        assert_eq!(
+            serde_json::to_value(&merged).expect("serializes")["later"],
+            json!({"x": true})
+        );
+    }
+
+    #[test]
+    fn test_record_reads_null_flags_as_missing() {
+        let mut v = serde_json::to_value(base()).expect("serializes");
+        v["funding_started"] = Value::Null;
+        v["observed"] = Value::Null;
+        let read: SwapRecord = serde_json::from_value(v).expect("parses");
+        assert!(!read.funding_started);
+        assert_eq!(read.observed, Observed::default());
     }
 
     #[test]

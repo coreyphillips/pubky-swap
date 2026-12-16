@@ -7,6 +7,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use pubky_dispatch_core::enc::hash;
+use pubky_dispatch_core::message::Message;
+
 use crate::record::KeptMessage;
 use crate::scopes::SwapScope;
 
@@ -471,13 +474,9 @@ impl Commit {
         Ok(())
     }
 
-    /// Check the commit fits the quote it names: its ID, a lock profile it offers, and the
-    /// quote's direction.
-    ///
-    /// # Errors
-    ///
-    /// The rule it breaks.
-    pub fn check_against(&self, quote: &Quote) -> Result<(), BodyError> {
+    /// The commit's fields fit the quote: its ID, a lock profile it offers, and the quote's
+    /// direction. [`check_commit`] adds the hash chain.
+    pub(crate) fn fits(&self, quote: &Quote) -> Result<(), BodyError> {
         if self.quote_id != quote.quote_id {
             return bad("the commit's `quote_id` is not the quote's");
         }
@@ -560,17 +559,11 @@ impl Contract {
         Ok(())
     }
 
-    /// The contract checks swap spec Section 5 states without the chain, the invoice decoder
-    /// or the lockup derivation: it answers the commit and the quote (`quote_id`,
-    /// `lock_profile`, the on-chain amount for the direction), and a reverse contract carries
-    /// a hold invoice while a submarine one carries none. The caller still checks the timeout
-    /// against the tip, the invoice, and that `lock` is the lockup it derived itself.
-    ///
-    /// # Errors
-    ///
-    /// The rule it breaks.
-    pub fn check_against(&self, commit: &Commit, quote: &Quote) -> Result<(), BodyError> {
-        commit.check_against(quote)?;
+    /// The contract's fields fit the commit and the quote: `quote_id`, `lock_profile`, the
+    /// on-chain amount for the direction, and a hold invoice on a reverse contract only.
+    /// [`check_contract`] adds the hash chain.
+    pub(crate) fn fits(&self, commit: &Commit, quote: &Quote) -> Result<(), BodyError> {
+        commit.fits(quote)?;
         if self.quote_id != commit.quote_id || self.lock_profile != commit.lock_profile {
             return bad("the contract's `quote_id` or `lock_profile` is not the commit's");
         }
@@ -586,6 +579,80 @@ impl Contract {
         }
         Ok(())
     }
+}
+
+/// A message's body with what links it into a swap's chain: its `refs` and its hash
+/// (Dispatch wire 1.5), the hash of its exact JSON bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Chained<T> {
+    /// The typed body.
+    pub body: T,
+    /// The message's `refs`.
+    pub refs: Vec<[u8; 32]>,
+    /// The message's hash.
+    pub hash: [u8; 32],
+}
+
+impl<T: for<'de> Deserialize<'de>> Chained<T> {
+    /// Read a message of `kind` from its exact JSON bytes: a quote from its frame's
+    /// `message`, a commit or contract from its kept `msg`.
+    ///
+    /// # Errors
+    ///
+    /// The rule it breaks: not a strict message, another kind, or a body that fails its
+    /// kind's checks ([`check_body`]).
+    pub fn parse(kind: Kind, json: &[u8]) -> Result<Self, BodyError> {
+        let message = Message::parse(json, &[])
+            .map_err(|_| BodyError("swap spec Section 5: not a strict JSON message".into()))?;
+        if message.kind != kind.as_str() {
+            return bad("the message is not of the kind expected in the chain");
+        }
+        check_body(kind, &message.body, json.len())?;
+        Ok(Self {
+            body: parse(&message.body, kind)?,
+            refs: message.refs,
+            hash: hash(json),
+        })
+    }
+}
+
+fn answers<T, U>(reply: &Chained<T>, to: &Chained<U>) -> bool {
+    reply.refs.first() == Some(&to.hash)
+}
+
+/// Check a commit answers its quote (swap spec Section 5): its `refs[0]` is the quote's hash,
+/// and its fields fit the quote. A provider runs it before acting on a commit.
+///
+/// # Errors
+///
+/// The rule it breaks.
+pub fn check_commit(commit: &Chained<Commit>, quote: &Chained<Quote>) -> Result<(), BodyError> {
+    if !answers(commit, quote) {
+        return bad("the commit's `refs[0]` is not the quote's hash");
+    }
+    commit.body.fits(&quote.body)
+}
+
+/// Check a contract before recording it, and so before funding anything (swap spec Section 5,
+/// Checking a contract), as far as it goes without the chain's tip, an invoice decoder or the
+/// lockup derivation: the hash chain (the contract's `refs[0]` is the commit's hash, the
+/// commit's is the quote's), and the fields of [`check_commit`] and of the contract against
+/// both. The caller still checks the timeout against the tip, the invoice, and that `lock` is
+/// the lockup it derived itself; Section 6 has every own app verify the kept messages too.
+///
+/// # Errors
+///
+/// The rule it breaks.
+pub fn check_contract(
+    contract: &Chained<Contract>,
+    commit: &Chained<Commit>,
+    quote: &Chained<Quote>,
+) -> Result<(), BodyError> {
+    if !answers(contract, commit) {
+        return bad("the contract's `refs[0]` is not the commit's hash");
+    }
+    check_commit(commit, quote)?;
+    contract.body.fits(&commit.body, &quote.body)
 }
 
 /// The leg status in `swap.status` (swap spec Section 5).
@@ -993,10 +1060,10 @@ mod tests {
     #[test]
     fn test_kinds_commit_must_fit_its_quote() {
         let q: Quote = typed(quote());
-        assert_eq!(typed::<Commit>(commit()).check_against(&q), Ok(()));
+        assert_eq!(typed::<Commit>(commit()).fits(&q), Ok(()));
         let mut taproot = commit();
         taproot["lock_profile"] = json!("taproot_boltz");
-        assert!(typed::<Commit>(taproot).check_against(&q).is_err());
+        assert!(typed::<Commit>(taproot).fits(&q).is_err());
     }
 
     #[test]
@@ -1012,6 +1079,63 @@ mod tests {
         );
     }
 
+    fn chained<T>(body: T, refs: Vec<[u8; 32]>, tag: u8) -> Chained<T> {
+        Chained {
+            body,
+            refs,
+            hash: [tag; 32],
+        }
+    }
+
+    #[test]
+    fn test_kinds_contract_chain_must_link_quote_commit_contract() {
+        let q = chained(typed::<Quote>(quote()), vec![], 1);
+        let c = chained(typed::<Commit>(commit()), vec![[1; 32]], 2);
+        let k = chained(typed::<Contract>(contract()), vec![[2; 32]], 3);
+        assert_eq!(check_contract(&k, &c, &q), Ok(()));
+        let to_other_commit = chained(typed::<Contract>(contract()), vec![[9; 32]], 3);
+        assert!(check_contract(&to_other_commit, &c, &q).is_err());
+        let to_other_quote = chained(typed::<Commit>(commit()), vec![[9; 32]], 2);
+        assert!(check_commit(&to_other_quote, &q).is_err());
+        assert!(check_contract(&k, &to_other_quote, &q).is_err());
+    }
+
+    #[test]
+    fn test_kinds_chained_reads_refs_and_hash_from_the_message() {
+        use pubky_dispatch_core::message::Sender;
+        let sender = Sender {
+            identity: [3; 32],
+            app_id: [4; 16],
+        };
+        let json = Message::new(
+            "swap.commit",
+            sender,
+            [5; 32],
+            1_700_000_000_000,
+            vec![[1; 32]],
+            body(commit()),
+        )
+        .and_then(|m| m.to_json())
+        .expect("message");
+        let read = Chained::<Commit>::parse(Kind::Commit, &json).expect("parses");
+        assert_eq!(read.refs, vec![[1; 32]]);
+        assert_eq!(read.hash, hash(&json));
+        assert!(Chained::<Commit>::parse(Kind::Contract, &json).is_err());
+        let mut bad = commit();
+        bad["owner_ref"] = json!("");
+        let json = Message::new(
+            "swap.commit",
+            sender,
+            [5; 32],
+            1_700_000_000_000,
+            vec![[1; 32]],
+            body(bad),
+        )
+        .and_then(|m| m.to_json())
+        .expect("message");
+        assert!(Chained::<Commit>::parse(Kind::Commit, &json).is_err());
+    }
+
     #[test]
     fn test_kinds_contract_lock_must_match_its_profile() {
         assert_eq!(check_body(Kind::Contract, &body(contract()), 0), Ok(()));
@@ -1023,13 +1147,13 @@ mod tests {
     #[test]
     fn test_kinds_contract_must_answer_commit_and_quote() {
         let (q, c): (Quote, Commit) = (typed(quote()), typed(commit()));
-        assert_eq!(typed::<Contract>(contract()).check_against(&c, &q), Ok(()));
+        assert_eq!(typed::<Contract>(contract()).fits(&c, &q), Ok(()));
         let mut total = contract();
         total["onchain_amount_sat"] = json!("20708");
-        assert!(typed::<Contract>(total).check_against(&c, &q).is_err());
+        assert!(typed::<Contract>(total).fits(&c, &q).is_err());
         let mut no_invoice = contract();
         no_invoice.as_object_mut().map(|m| m.remove("invoice"));
-        assert!(typed::<Contract>(no_invoice).check_against(&c, &q).is_err());
+        assert!(typed::<Contract>(no_invoice).fits(&c, &q).is_err());
     }
 
     #[test]
@@ -1053,8 +1177,7 @@ mod tests {
     }
 
     fn kept() -> Value {
-        json!({"app_id": "app", "sig": pubky_dispatch_core::enc::b64(&[1; 64]), "msg": "e30",
-            "cert": {"body": "e30", "sig": "AA"}, "accepted_at": null})
+        serde_json::to_value(crate::record::tests::real_kept()).expect("serializes")
     }
 
     fn listed() -> Value {
