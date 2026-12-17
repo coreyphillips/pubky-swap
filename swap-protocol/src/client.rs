@@ -12,8 +12,11 @@
 //! (swap spec Section 6, "What the owner keeps from its inbox"): the owner registers each
 //! one it sends with [`hold`] before the commit or request can be answered, and the receive
 //! step holds the commit of every `swap.swaps` record it observes that isn't final, in the
-//! read that brings the record, so another own app's swap is held before its answers in
-//! that read are judged. The answer goes into one slot per role under
+//! read that brings the record, so another own app's swap is held before the answers later
+//! in that read are judged. An answer the feed shows before any record this app can read,
+//! such as one before a record rewritten since, finds nothing held and is consumed: for a
+//! swap it first learns of from a record, the owner asks again with `swap.status_request`
+//! (swap spec Section 9.1). The answer goes into one slot per role under
 //! [`ANSWER_PREFIX`]. The owner logic writes a slot into the swap's record, then empties it
 //! with [`take`], and [`release`] forgets a commit or request with its slots. An answer to
 //! nothing held is consumed with no processed pair (Dispatch spec 11), so what a provider
@@ -29,8 +32,8 @@ use pubky_dispatch_client::app::{
     ReceivedMessage, RecordContent, RecordExpiry, RecordObservation, ResendNeeded, StoreFailure,
 };
 use pubky_dispatch_client::StoreError;
-use pubky_dispatch_core::enc::{b64, unb64};
-use pubky_dispatch_core::message::Message;
+use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
+use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::time::rfc3339;
 use serde::{Deserialize, Serialize};
@@ -38,7 +41,7 @@ use serde_json::{Map, Value};
 
 use crate::collection;
 use crate::kinds::{self, Chained, Commit, Dir, Kind, Status};
-use crate::record::{KeptMessage, SwapRecord};
+use crate::record::KeptMessage;
 use crate::scopes::{is_own_root, permissions_for, SwapScope, PROTOCOL};
 
 /// The local key prefix of received messages: `inbox/<generation>/<seq>`, each 20 digits, the
@@ -79,6 +82,10 @@ pub struct Held {
     /// A submarine commit's `payment_hash`: a status preimage that hashes to it is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payment_hash: Option<String>,
+    /// Another own app wrote the commit: its contract is that app's to record (swap spec
+    /// Section 6, "Verified on use"), so this app keeps none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub other_app: bool,
 }
 
 impl Held {
@@ -90,6 +97,7 @@ impl Held {
             provider: b64(provider),
             payment_hash: (commit.dir() == Some(Dir::Submarine))
                 .then(|| commit.payment_hash.clone()),
+            other_app: false,
         }
     }
 
@@ -99,6 +107,7 @@ impl Held {
             kind: HeldKind::StatusRequest,
             provider: b64(provider),
             payment_hash: None,
+            other_app: false,
         }
     }
 
@@ -108,6 +117,7 @@ impl Held {
             kind: HeldKind::ListRequest,
             provider: b64(provider),
             payment_hash: None,
+            other_app: false,
         }
     }
 }
@@ -115,7 +125,8 @@ impl Held {
 /// The slot a kept answer fills: at most one of each per held commit or request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
-    /// A commit's first contract: a `swap.contract`, or a `swap.status` carrying one.
+    /// A commit's first contract: a `swap.contract`, or a `swap.status` carrying one that
+    /// answers the commit. Kept only where this app may record it ([`Held::other_app`]).
     Contract,
     /// A commit's `swap.status` with the latest acceptance time.
     Status,
@@ -217,17 +228,48 @@ fn preimage_matches(preimage: &str, payment_hash: &str) -> bool {
     bytes.is_some_and(|b| hex(&Sha256::digest(b)) == payment_hash)
 }
 
-/// The write that holds the commit a `swap.swaps` record holds, for an own app that learns
-/// of the swap from the record: none for a final record, or one whose commit or provider
-/// doesn't read.
-pub fn hold_from_record(record: &SwapRecord) -> Option<LocalWrite> {
+/// The members of a `swap.swaps` record the hold reads; any others, values this version
+/// doesn't know included, are left alone.
+#[derive(Deserialize)]
+struct RecordHold {
+    provider: String,
+    commit: Option<KeptMessage>,
+    contract: Option<Value>,
+    final_at: Option<String>,
+    #[serde(default)]
+    uploaded: bool,
+}
+
+/// The write that holds the commit the `swap.swaps` record `json` holds, for the own app
+/// `app_id` that learns of the swap from the record: none for a final record, or one whose
+/// commit or provider doesn't read. A commit another own app wrote is held as
+/// [`Held::other_app`], unless the record is an upload with no contract, which any own app
+/// recovering it may complete (swap spec Section 6, "Verified on use").
+pub fn hold_from_record(json: &[u8], app_id: &[u8; 16]) -> Option<LocalWrite> {
+    let record: RecordHold = serde_json::from_slice(json).ok()?;
     if record.final_at.is_some() {
         return None;
     }
-    let provider: [u8; 32] = unb64(&record.provider).ok()?.try_into().ok()?;
-    let json = unb64(&record.commit.as_ref()?.msg).ok()?;
-    let commit = Chained::<Commit>::parse(&json).ok()?;
-    hold(&commit.hash, &Held::commit(&commit.body, &provider)).ok()
+    let provider = pubky_key(&record.provider).ok()?;
+    let kept = record.commit?;
+    let message = unb64(&kept.msg).ok()?;
+    let commit = Chained::<Commit>::parse(&message).ok()?;
+    let mine = Sender {
+        identity: commit.from,
+        app_id: *app_id,
+    }
+    .app_id_text();
+    let mut held = Held::commit(&commit.body, &provider);
+    held.other_app = kept.app_id != mine && !(record.uploaded && record.contract.is_none());
+    hold(&commit.hash, &held).ok()
+}
+
+/// Whether the contract `kept` carries answers the commit `of`.
+fn contract_answers(kept: &KeptMessage, of: &[u8; 32]) -> bool {
+    unb64(&kept.msg)
+        .ok()
+        .and_then(|json| Message::parse(&json, &[]).ok())
+        .is_some_and(|m| m.kind == Kind::Contract.as_str() && m.refs.first() == Some(of))
 }
 
 /// The outcome of a store read or write that failed: retried when the store may recover.
@@ -429,7 +471,7 @@ impl Protocol for SwapProtocol {
     fn observe_record(
         &self,
         observation: &RecordObservation<'_>,
-        _context: &ReceiveContext<'_>,
+        context: &ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, StoreFailure> {
         if observation.record.collection != collection::SWAPS {
             return Ok(Vec::new());
@@ -437,9 +479,7 @@ impl Protocol for SwapProtocol {
         let RecordContent::Value(bytes) = &observation.record.content else {
             return Ok(Vec::new());
         };
-        Ok(serde_json::from_slice::<SwapRecord>(bytes)
-            .ok()
-            .and_then(|record| hold_from_record(&record))
+        Ok(hold_from_record(bytes, &context.app_id())
             .into_iter()
             .collect())
     }
@@ -498,7 +538,9 @@ fn keep_answer(
     }
     let mut roles = Vec::with_capacity(3);
     match (held.kind, kind) {
-        (HeldKind::Commit, Kind::Contract) => roles.push(Role::Contract),
+        (HeldKind::Commit, Kind::Contract) if !held.other_app => roles.push(Role::Contract),
+        // Another own app's contract is that app's to record: processed with no effect.
+        (HeldKind::Commit, Kind::Contract) => {}
         (HeldKind::Commit, Kind::Refusal) => roles.push(Role::Refusal),
         (HeldKind::Commit, Kind::Status) => {
             roles.push(Role::Status);
@@ -508,7 +550,12 @@ fn keep_answer(
             if let Ok(status) = status {
                 // A contract carried in a status is kept as the commit's contract too, so a
                 // later status can't take it away.
-                if status.contract.is_some() {
+                if !held.other_app
+                    && status
+                        .contract
+                        .as_ref()
+                        .is_some_and(|c| contract_answers(c, of))
+                {
                     roles.push(Role::Contract);
                 }
                 if let (Some(preimage), Some(payment_hash)) =

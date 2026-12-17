@@ -16,7 +16,7 @@ use pubky_dispatch_client::testing::{
     AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
 };
 use pubky_dispatch_client::transport::Transport;
-use pubky_dispatch_core::enc::{b64, hash};
+use pubky_dispatch_core::enc::{b64, hash, pubky_id};
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{json, Map, Value};
@@ -416,7 +416,7 @@ fn submarine_commit(payment_hash: &str) -> Commit {
 }
 
 /// A message of `kind` from the owner's wallet to the provider, as a record or status keeps it.
-fn kept_message(w: &World, kind: Kind, b: Value) -> Value {
+fn kept_message(w: &World, kind: Kind, refs: Vec<[u8; 32]>, b: Value) -> Value {
     let (from, to, name) = if kind.sender() == swap_protocol::SwapScope::Swap {
         (&w.owner, w.provider.identity().public(), "wallet")
     } else {
@@ -424,7 +424,7 @@ fn kept_message(w: &World, kind: Kind, b: Value) -> Value {
     };
     let keys = from.identity().app_keys(name);
     let sender = Sender::of_app(from.identity().public(), &keys);
-    let json = Message::new(kind.as_str(), sender, to, START_MS, vec![], body(b))
+    let json = Message::new(kind.as_str(), sender, to, START_MS, refs, body(b))
         .unwrap()
         .to_json()
         .unwrap();
@@ -628,8 +628,12 @@ async fn test_flow_owner_keeps_a_contract_carried_in_a_status() {
     );
     let of = [1; 32];
     let (mut wallet, mut desk) = holding(&w, of, &held).await;
+    // A contract that answers some other commit doesn't take the slot.
+    let mut other = status("in_transit", "lockup_pending");
+    other["contract"] = kept_message(&w, Kind::Contract, vec![[2; 32]], contract());
+    answer(&w, &mut desk, 1_000, Kind::Status, of, other).await;
     let mut with = status("in_transit", "lockup_pending");
-    with["contract"] = kept_message(&w, Kind::Contract, contract());
+    with["contract"] = kept_message(&w, Kind::Contract, vec![of], contract());
     answer(&w, &mut desk, 1_000, Kind::Status, of, with).await;
     answer(
         &w,
@@ -648,7 +652,17 @@ async fn test_flow_owner_keeps_a_contract_carried_in_a_status() {
         json!("lockup_confirmed")
     );
     let contract = slot(&wallet, &of, Role::Contract).await.unwrap();
-    assert!(carried(&contract)["body"]["contract"].is_object());
+    let nested: Value = {
+        use base64::Engine;
+        let msg = carried(&contract)["body"]["contract"]["msg"].clone();
+        serde_json::from_slice(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(msg.as_str().unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(nested["refs"][0], json!(b64(&of)));
 }
 
 #[tokio::test]
@@ -711,6 +725,7 @@ async fn test_flow_second_device_holds_a_commit_from_the_swap_record() {
     let kept_commit = kept_message(
         &w,
         Kind::Commit,
+        vec![],
         serde_json::to_value(submarine_commit(&payment_hash)).unwrap(),
     );
     let commit_hash = {
@@ -721,9 +736,11 @@ async fn test_flow_second_device_holds_a_commit_from_the_swap_record() {
                 .unwrap(),
         )
     };
-    let record = json!({"v": 1, "provider": b64(&provider), "dir": "submarine", "quote_id": QID,
+    // A `detail` this version doesn't know doesn't stop the hold.
+    let record = json!({"v": 1, "provider": pubky_id(&provider), "dir": "submarine", "quote_id": QID,
         "quote": "ZnJhbWU", "quote_checked_at": "2026-01-01T00:00:00.000Z",
-        "owner_ref": "bitkit-swap-v4:test", "commit": kept_commit});
+        "owner_ref": "bitkit-swap-v4:test", "commit": kept_commit,
+        "state": "in_transit", "detail": "later_detail", "state_at": "2026-01-01T00:00:00.000Z"});
     let target = RecordTarget {
         collection: collection::collection(),
         natural_key: collection::natural_key(&provider, &uuid_bytes(QID).unwrap()),
@@ -740,6 +757,27 @@ async fn test_flow_second_device_holds_a_commit_from_the_swap_record() {
     phone.receive(None).await.unwrap();
     assert!(slot(&phone, &commit_hash, Role::Status).await.is_some());
     assert!(slot(&phone, &commit_hash, Role::Preimage).await.is_some());
+    // The contract is the wallet's to record: the phone keeps none.
+    let held: Held = serde_json::from_slice(
+        &phone
+            .protocol_get("swap", &held_key(&commit_hash))
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(held.other_app);
+    answer(
+        &w,
+        &mut desk,
+        1_000,
+        Kind::Contract,
+        commit_hash,
+        contract(),
+    )
+    .await;
+    phone.receive(None).await.unwrap();
+    assert!(slot(&phone, &commit_hash, Role::Contract).await.is_none());
 
     // Once the record is final, a device that hasn't held the commit holds nothing for it.
     let mut tablet = w

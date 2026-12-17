@@ -358,7 +358,8 @@ fn same<T: PartialEq>(member: &'static str, stored: &T, mine: &T) -> Result<(), 
 ///   it out (a funding txid, save the same one on a reverse swap; a claim txid on a reverse
 ///   swap; a preimage on a submarine one; `uploaded` or `recovered: true`, on either side);
 /// - members this version doesn't know are kept, the stored value first;
-/// - `state` and `detail` come from the later `state_at`;
+/// - `state` and `detail` come from the later `state_at`, the written record's on the same
+///   one;
 /// - each txid in `observed` is kept once seen, the stored one first; a replaced transaction
 ///   giving way to the one that confirmed is the caller's, which knows the chain; `preimage`
 ///   is set once.
@@ -483,11 +484,14 @@ pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOn
         )
     };
     let at = |r: &SwapRecord| r.state_at.as_deref().and_then(|s| parse_rfc3339(s).ok());
-    let (state, detail, state_at) = if at(mine) > at(stored) {
-        (mine.state, mine.detail, mine.state_at.clone())
-    } else {
-        (stored.state, stored.detail, stored.state_at.clone())
-    };
+    // On the same time the write being merged wins: it is the later one to have read the
+    // record, as the receive step keeps the later of two statuses accepted together.
+    let (state, detail, state_at) =
+        if at(mine) > at(stored) || (at(mine).is_some() && at(mine) == at(stored)) {
+            (mine.state, mine.detail, mine.state_at.clone())
+        } else {
+            (stored.state, stored.detail, stored.state_at.clone())
+        };
     let unfunded_alone = |r: &SwapRecord| r.unfunded && !r.timed_out;
     // The post-timeout `unfunded` and `timed_out` pair is written only on a record with no
     // funding txid recorded (swap spec Section 6, Final): merged over one, it is dropped.
@@ -1268,6 +1272,25 @@ pub(crate) mod tests {
             request: None,
         });
         assert_eq!(merge(&stored, &mine).map(|r| r.refusal), Ok(None));
+    }
+
+    #[test]
+    fn test_record_merge_takes_the_written_status_on_the_same_time() {
+        let mut stored = base();
+        stored.state = Some(State::InTransit);
+        stored.state_at = Some("2026-12-11T12:00:00.000Z".into());
+        let mut mine = base();
+        mine.state = Some(State::Delivered);
+        mine.state_at = Some("2026-12-11T12:00:00Z".into());
+        assert_eq!(
+            merge(&stored, &mine).map(|r| r.state),
+            Ok(Some(State::Delivered))
+        );
+        // A write with no status of its own keeps the stored one.
+        assert_eq!(
+            merge(&stored, &base()).map(|r| r.state),
+            Ok(Some(State::InTransit))
+        );
     }
 
     #[test]
