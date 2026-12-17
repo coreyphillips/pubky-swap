@@ -40,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::collection;
-use crate::kinds::{self, Chained, Commit, Dir, Kind, Status};
+use crate::kinds::{self, Chained, Commit, Contract, Dir, Kind, Status};
 use crate::record::KeptMessage;
 use crate::scopes::{is_own_root, permissions_for, SwapScope, PROTOCOL};
 
@@ -234,18 +234,15 @@ fn preimage_matches(preimage: &str, payment_hash: &str) -> bool {
 struct RecordHold {
     provider: String,
     commit: Option<KeptMessage>,
-    contract: Option<Value>,
     final_at: Option<String>,
-    // `null` reads as absent (Dispatch wire 1.1).
-    #[serde(default)]
-    uploaded: Option<bool>,
 }
 
 /// The write that holds the commit the `swap.swaps` record `json` holds, for the own app
 /// `app_id` that learns of the swap from the record: none for a final record, or one whose
 /// commit or provider doesn't read. A commit another own app wrote is held as
-/// [`Held::other_app`], unless the record is an upload with no contract, which any own app
-/// recovering it may complete (swap spec Section 6, "Verified on use").
+/// [`Held::other_app`]: its contract is that app's to record. An app completing an uploaded
+/// record recovers the contract with `swap.status_request` (swap spec Section 6, "Verified
+/// on use"), whose answer it keeps under its own hold.
 pub fn hold_from_record(json: &[u8], app_id: &[u8; 16]) -> Option<LocalWrite> {
     let record: RecordHold = serde_json::from_slice(json).ok()?;
     if record.final_at.is_some() {
@@ -261,17 +258,17 @@ pub fn hold_from_record(json: &[u8], app_id: &[u8; 16]) -> Option<LocalWrite> {
     }
     .app_id_text();
     let mut held = Held::commit(&commit.body, &provider);
-    held.other_app =
-        kept.app_id != mine && !(record.uploaded == Some(true) && record.contract.is_none());
+    held.other_app = kept.app_id != mine;
     hold(&commit.hash, &held).ok()
 }
 
-/// Whether the contract `kept` carries answers the commit `of`.
-fn contract_answers(kept: &KeptMessage, of: &[u8; 32]) -> bool {
+/// Whether the contract `kept` carries is a valid contract from `provider` that answers the
+/// commit `of`.
+fn contract_answers(kept: &KeptMessage, of: &[u8; 32], provider: &str) -> bool {
     unb64(&kept.msg)
         .ok()
-        .and_then(|json| Message::parse(&json, &[]).ok())
-        .is_some_and(|m| m.kind == Kind::Contract.as_str() && m.refs.first() == Some(of))
+        .and_then(|json| Chained::<Contract>::parse(&json).ok())
+        .is_some_and(|c| c.refs.first() == Some(of) && b64(&c.from) == provider)
 }
 
 /// The outcome of a store read or write that failed: retried when the store may recover.
@@ -556,7 +553,7 @@ fn keep_answer(
                     && status
                         .contract
                         .as_ref()
-                        .is_some_and(|c| contract_answers(c, of))
+                        .is_some_and(|c| contract_answers(c, of, &held.provider))
                 {
                     roles.push(Role::Contract);
                 }
@@ -668,8 +665,7 @@ mod tests {
         .unwrap();
         serde_json::json!({"provider": pubky_dispatch_core::enc::pubky_id(&[5; 32]),
             "commit": {"app_id": sender.app_id_text(), "sig": "s", "msg": b64(&json),
-                "cert": {}, "accepted_at": null},
-            "uploaded": null})
+                "cert": {}, "accepted_at": null}})
     }
 
     #[test]
@@ -678,13 +674,6 @@ mod tests {
         assert!(!held_from(record([4; 16]), [4; 16]).unwrap().other_app);
         // Another own app's: that app records the contract.
         assert!(held_from(record([4; 16]), [6; 16]).unwrap().other_app);
-        // An upload with no contract: any own app recovering it may complete it.
-        let mut uploaded = record([4; 16]);
-        uploaded["uploaded"] = serde_json::json!(true);
-        assert!(!held_from(uploaded.clone(), [6; 16]).unwrap().other_app);
-        // One holding a contract already: still the other app's.
-        uploaded["contract"] = serde_json::json!({});
-        assert!(held_from(uploaded, [6; 16]).unwrap().other_app);
         // A final record holds nothing.
         let mut done = record([4; 16]);
         done["final_at"] = serde_json::json!("2026-01-01T00:00:00.000Z");
