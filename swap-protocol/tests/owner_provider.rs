@@ -776,6 +776,9 @@ async fn test_flow_second_device_holds_a_commit_from_the_swap_record() {
         contract(),
     )
     .await;
+    let mut carrying = status("in_transit", "lockup_pending");
+    carrying["contract"] = kept_message(&w, Kind::Contract, vec![commit_hash], contract());
+    answer(&w, &mut desk, 1_000, Kind::Status, commit_hash, carrying).await;
     phone.receive(None).await.unwrap();
     assert!(slot(&phone, &commit_hash, Role::Contract).await.is_none());
 

@@ -236,8 +236,9 @@ struct RecordHold {
     commit: Option<KeptMessage>,
     contract: Option<Value>,
     final_at: Option<String>,
+    // `null` reads as absent (Dispatch wire 1.1).
     #[serde(default)]
-    uploaded: bool,
+    uploaded: Option<bool>,
 }
 
 /// The write that holds the commit the `swap.swaps` record `json` holds, for the own app
@@ -260,7 +261,8 @@ pub fn hold_from_record(json: &[u8], app_id: &[u8; 16]) -> Option<LocalWrite> {
     }
     .app_id_text();
     let mut held = Held::commit(&commit.body, &provider);
-    held.other_app = kept.app_id != mine && !(record.uploaded && record.contract.is_none());
+    held.other_app =
+        kept.app_id != mine && !(record.uploaded == Some(true) && record.contract.is_none());
     hold(&commit.hash, &held).ok()
 }
 
@@ -635,6 +637,58 @@ mod tests {
             Map::new(),
         )
         .unwrap()
+    }
+
+    fn held_from(record: serde_json::Value, app_id: [u8; 16]) -> Option<Held> {
+        match hold_from_record(record.to_string().as_bytes(), &app_id)? {
+            LocalWrite::Put { value, .. } => serde_json::from_slice(&value).ok(),
+            _ => None,
+        }
+    }
+
+    fn record(commit_app: [u8; 16]) -> serde_json::Value {
+        let commit = serde_json::json!({"quote_id": "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "lock_profile": "p2wsh", "owner_ref": "bitkit-swap-v4:t", "claim_pubkey":
+            "02c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5",
+            "payment_hash": "8ad1e5f1d0b8f5a39a4e1f0a6b7e4f1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f70"});
+        let sender = Sender {
+            identity: [3; 32],
+            app_id: commit_app,
+        };
+        let json = Message::new(
+            "swap.commit",
+            sender,
+            [5; 32],
+            START_MS,
+            vec![],
+            commit.as_object().cloned().unwrap(),
+        )
+        .unwrap()
+        .to_json()
+        .unwrap();
+        serde_json::json!({"provider": pubky_dispatch_core::enc::pubky_id(&[5; 32]),
+            "commit": {"app_id": sender.app_id_text(), "sig": "s", "msg": b64(&json),
+                "cert": {}, "accepted_at": null},
+            "uploaded": null})
+    }
+
+    #[test]
+    fn test_client_record_hold_marks_another_app_s_commit() {
+        // This app's own commit: it keeps the contract.
+        assert!(!held_from(record([4; 16]), [4; 16]).unwrap().other_app);
+        // Another own app's: that app records the contract.
+        assert!(held_from(record([4; 16]), [6; 16]).unwrap().other_app);
+        // An upload with no contract: any own app recovering it may complete it.
+        let mut uploaded = record([4; 16]);
+        uploaded["uploaded"] = serde_json::json!(true);
+        assert!(!held_from(uploaded.clone(), [6; 16]).unwrap().other_app);
+        // One holding a contract already: still the other app's.
+        uploaded["contract"] = serde_json::json!({});
+        assert!(held_from(uploaded, [6; 16]).unwrap().other_app);
+        // A final record holds nothing.
+        let mut done = record([4; 16]);
+        done["final_at"] = serde_json::json!("2026-01-01T00:00:00.000Z");
+        assert_eq!(held_from(done, [4; 16]), None);
     }
 
     #[test]
