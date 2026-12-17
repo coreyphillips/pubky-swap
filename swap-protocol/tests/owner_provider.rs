@@ -17,7 +17,10 @@ use pubky_dispatch_client::transport::Transport;
 use pubky_dispatch_core::enc::hash;
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{json, Map, Value};
-use swap_protocol::client::{Received, INBOX_PREFIX};
+use swap_protocol::client::{
+    answer_key, answer_prefix, hold, release, take, Held, Received, Role, ANSWER_PREFIX,
+    INBOX_PREFIX,
+};
 use swap_protocol::kinds::{check_contract, ChainKind, Chained, Commit, Contract, Kind, Quote};
 use swap_protocol::scopes::permissions_for;
 use swap_protocol::{collection, SwapProtocol};
@@ -44,6 +47,7 @@ struct World {
     owner: TestSigner,
     provider: TestSigner,
     router: Arc<Router>,
+    clock: Arc<TestClock>,
 }
 
 impl World {
@@ -69,6 +73,7 @@ impl World {
             owner,
             provider,
             router,
+            clock,
         }
     }
 
@@ -140,6 +145,34 @@ async fn send(app: &mut App, message: OutgoingMessage) -> (Delivery, [u8; 32]) {
     (app.flush_message(&msg_id).await.unwrap().unwrap(), sent)
 }
 
+/// Sign `message`, hold it as `held` before it is queued, then send it.
+async fn send_held(app: &mut App, message: OutgoingMessage, held: &Held) -> (Delivery, [u8; 32]) {
+    let signed = app.sign_message(message).unwrap();
+    let sent = signed.hash();
+    app.protocol_commit("swap", &[hold(&sent, held).unwrap()])
+        .await
+        .unwrap();
+    let msg_id = app.queue_signed(signed).await.unwrap();
+    (app.flush_message(&msg_id).await.unwrap().unwrap(), sent)
+}
+
+/// The answer kept for `of` in `role`.
+async fn slot(app: &App, of: &[u8; 32], role: Role) -> Option<Received> {
+    app.protocol_get("swap", &answer_key(of, role))
+        .await
+        .unwrap()
+        .filter(|v| !v.is_empty())
+        .map(|v| serde_json::from_slice(&v).unwrap())
+}
+
+/// Every kept answer.
+async fn answers(app: &App) -> usize {
+    app.protocol_scan("swap", ANSWER_PREFIX)
+        .await
+        .unwrap()
+        .len()
+}
+
 async fn inbox(app: &App) -> Vec<Received> {
     app.protocol_scan("swap", INBOX_PREFIX)
         .await
@@ -180,7 +213,11 @@ async fn test_flow_first_contact_commit_and_contract() {
     let mut message = OutgoingMessage::new(provider, Kind::Commit.as_str(), body(commit()));
     message.refs = vec![quote_hash];
     message.invite_code = Some(code.code.clone());
-    let (delivery, commit_hash) = send(&mut wallet, message).await;
+    let held = Held::commit(
+        &serde_json::from_value::<Commit>(commit()).unwrap(),
+        &provider,
+    );
+    let (delivery, commit_hash) = send_held(&mut wallet, message, &held).await;
     assert!(
         matches!(delivery, Delivery::Accepted { .. }),
         "{delivery:?}"
@@ -209,8 +246,9 @@ async fn test_flow_first_contact_commit_and_contract() {
         "{delivery:?}"
     );
     wallet.receive(None).await.unwrap();
-    let got = inbox(&wallet).await;
-    assert_eq!(got.len(), 1);
+    // The owner keeps it in the commit's contract slot, not in the inbox.
+    assert!(inbox(&wallet).await.is_empty());
+    let got = [slot(&wallet, &commit_hash, Role::Contract).await.unwrap()];
     assert_eq!(got[0].kind, "swap.contract");
 
     // The kept contract passes the contract checks against the commit and the quote, its
@@ -225,15 +263,28 @@ async fn test_flow_first_contact_commit_and_contract() {
     let kept_contract: Chained<Contract> = chained(&got[0]);
     assert_eq!(check_contract(&kept_contract, &kept_commit, &q), Ok(()));
 
-    // A contract that answers some other commit fails them, though its fields fit.
+    // A contract that answers a commit the owner doesn't hold is consumed: nothing is kept,
+    // and the cursor moves past it (swap spec Section 6, "What the owner keeps from its
+    // inbox").
     let mut message = OutgoingMessage::new(owner, Kind::Contract.as_str(), body(contract()));
     message.refs = vec![[9; 32]];
     send(&mut desk, message).await;
+    let before = wallet.cursor();
     wallet.receive(None).await.unwrap();
-    let got = inbox(&wallet).await;
-    assert_eq!(got.len(), 2);
-    let other: Chained<Contract> = chained(&got[1]);
-    assert!(check_contract(&other, &kept_commit, &q).is_err());
+    assert!(wallet.cursor() > before);
+    assert_eq!(answers(&wallet).await, 1);
+    assert!(inbox(&wallet).await.is_empty());
+
+    // A second contract for the held commit leaves the first one in its slot.
+    let mut second = contract();
+    second["timeout_block_height"] = json!(1200);
+    let mut message = OutgoingMessage::new(owner, Kind::Contract.as_str(), body(second));
+    message.refs = vec![commit_hash];
+    send(&mut desk, message).await;
+    wallet.receive(None).await.unwrap();
+    let kept = slot(&wallet, &commit_hash, Role::Contract).await.unwrap();
+    assert_eq!(kept.kept.msg, got[0].kept.msg);
+    assert_eq!(answers(&wallet).await, 1);
 }
 
 #[tokio::test]
@@ -290,6 +341,315 @@ async fn test_flow_app_with_extra_permissions_cannot_join() {
     let joined = w.join(&w.owner, "wallet", "swap", &Permission::ALL).await;
     let error = joined.err().unwrap_or_default();
     assert!(error.contains("swap spec Section 2"), "{error}");
+}
+
+/// An owner and a provider, the owner holding `of` as `held`, the provider admitted to its
+/// inbox.
+async fn holding(w: &World, of: [u8; 32], held: &Held) -> (App, App) {
+    let mut wallet = w.owner_app().await;
+    let desk = w.provider_app().await;
+    wallet
+        .invite(&w.provider.identity().public())
+        .await
+        .unwrap();
+    wallet
+        .protocol_commit("swap", &[hold(&of, held).unwrap()])
+        .await
+        .unwrap();
+    (wallet, desk)
+}
+
+/// The provider answers `of` with `kind` and `b`, `later_ms` after its last answer; the
+/// message's ID.
+async fn answer(
+    w: &World,
+    desk: &mut App,
+    later_ms: u64,
+    kind: Kind,
+    of: [u8; 32],
+    b: Value,
+) -> String {
+    w.clock.advance_ms(later_ms);
+    let mut message = OutgoingMessage::new(w.owner.identity().public(), kind.as_str(), body(b));
+    message.refs = vec![of];
+    let signed = desk.sign_message(message).unwrap();
+    let msg_id = desk.queue_signed(signed).await.unwrap();
+    let delivery = desk.flush_message(&msg_id).await.unwrap().unwrap();
+    assert!(
+        matches!(delivery, Delivery::Accepted { .. }),
+        "{delivery:?}"
+    );
+    msg_id
+}
+
+/// Whether the owner kept a processed pair for the provider's message `msg_id`: a message
+/// consumed has none (Dispatch spec 11). Forgets it.
+async fn pair_kept(w: &World, wallet: &mut App, msg_id: &str) -> bool {
+    wallet
+        .forget_processed("swap", w.provider.identity().public(), msg_id, &[])
+        .await
+        .unwrap()
+}
+
+fn status(state: &str, detail: &str) -> Value {
+    json!({"quote_id": QID, "swap_id": SID, "state": state, "detail": detail})
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn submarine_commit(payment_hash: &str) -> Commit {
+    serde_json::from_value(json!({"quote_id": QID, "lock_profile": "p2wsh",
+        "payment_hash": payment_hash, "owner_ref": "bitkit-swap-v4:test",
+        "refund_pubkey": KEY, "invoice": "lnbcrt207080n1example"}))
+    .unwrap()
+}
+
+fn carried(kept: &Received) -> Value {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(&kept.kept.msg)
+        .unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn test_flow_owner_keeps_the_latest_status_and_a_matching_preimage() {
+    let preimage = "11".repeat(32);
+    let w = World::new();
+    let provider = w.provider.identity().public();
+    let held = Held::commit(&submarine_commit(&sha256_hex(&[0x11; 32])), &provider);
+    assert!(held.payment_hash.is_some());
+    let of = [7; 32];
+    let (mut wallet, mut desk) = holding(&w, of, &held).await;
+
+    // A preimage that doesn't hash to the commit's `payment_hash` isn't kept as one.
+    let mut wrong = status("in_transit", "invoice_pending");
+    wrong["preimage"] = json!("22".repeat(32));
+    answer(&w, &mut desk, 1_000, Kind::Status, of, wrong).await;
+    let mut right = status("delivered", "invoice_paid");
+    right["preimage"] = json!(preimage);
+    answer(&w, &mut desk, 1_000, Kind::Status, of, right).await;
+    answer(
+        &w,
+        &mut desk,
+        1_000,
+        Kind::Status,
+        of,
+        status("delivered", "invoice_paid"),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+
+    // The latest status is kept, and the status that carried the matching preimage beside it.
+    let latest = slot(&wallet, &of, Role::Status).await.unwrap();
+    let with_preimage = slot(&wallet, &of, Role::Preimage).await.unwrap();
+    assert!(latest.accepted_at_ms > with_preimage.accepted_at_ms);
+    assert_eq!(carried(&with_preimage)["body"]["preimage"], json!(preimage));
+    assert_eq!(answers(&wallet).await, 2);
+
+    // Once the owner has written it into the record it empties the slot, and releasing the
+    // commit consumes its later answers.
+    wallet
+        .protocol_commit("swap", &[take(&of, Role::Preimage)])
+        .await
+        .unwrap();
+    assert!(slot(&wallet, &of, Role::Preimage).await.is_none());
+    // A taken slot stays filled: a later status carrying the preimage doesn't refill it.
+    let mut again = status("delivered", "invoice_paid");
+    again["preimage"] = json!(preimage);
+    answer(&w, &mut desk, 1_000, Kind::Status, of, again).await;
+    wallet.receive(None).await.unwrap();
+    assert!(slot(&wallet, &of, Role::Preimage).await.is_none());
+    wallet.protocol_commit("swap", &release(&of)).await.unwrap();
+    assert!(wallet
+        .protocol_scan("swap", &answer_prefix(&of))
+        .await
+        .unwrap()
+        .is_empty());
+    let after = answer(
+        &w,
+        &mut desk,
+        1_000,
+        Kind::Status,
+        of,
+        status("delivered", "invoice_paid"),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(answers(&wallet).await, 0);
+    assert!(!pair_kept(&w, &mut wallet, &after).await);
+}
+
+#[tokio::test]
+async fn test_flow_owner_keeps_no_preimage_for_a_reverse_commit() {
+    let w = World::new();
+    let provider = w.provider.identity().public();
+    let held = Held::commit(
+        &serde_json::from_value::<Commit>(commit()).unwrap(),
+        &provider,
+    );
+    assert_eq!(held.payment_hash, None);
+    let of = [5; 32];
+    let (mut wallet, mut desk) = holding(&w, of, &held).await;
+    let mut with = status("delivered", "invoice_paid");
+    with["preimage"] = json!("11".repeat(32));
+    answer(&w, &mut desk, 1_000, Kind::Status, of, with).await;
+    wallet.receive(None).await.unwrap();
+    assert!(slot(&wallet, &of, Role::Status).await.is_some());
+    assert!(slot(&wallet, &of, Role::Preimage).await.is_none());
+}
+
+#[tokio::test]
+async fn test_flow_owner_keeps_a_status_only_while_it_is_the_latest() {
+    let w = World::new();
+    let provider = w.provider.identity().public();
+    let held = Held::commit(
+        &serde_json::from_value::<Commit>(commit()).unwrap(),
+        &provider,
+    );
+    let of = [4; 32];
+    let (mut wallet, mut desk) = holding(&w, of, &held).await;
+    let first = answer(
+        &w,
+        &mut desk,
+        1_000,
+        Kind::Status,
+        of,
+        status("pending", "created"),
+    )
+    .await;
+    // Accepted at the same time: it doesn't replace the kept one.
+    let same = answer(
+        &w,
+        &mut desk,
+        0,
+        Kind::Status,
+        of,
+        status("in_transit", "lockup_pending"),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    let kept = slot(&wallet, &of, Role::Status).await.unwrap();
+    assert_eq!(carried(&kept)["body"]["state"], json!("pending"));
+
+    assert_eq!(answers(&wallet).await, 1);
+
+    // Each answered something held: its pair stays, so a re-sent copy can't replace it.
+    for msg_id in [first, same] {
+        assert!(pair_kept(&w, &mut wallet, &msg_id).await);
+    }
+}
+
+#[tokio::test]
+async fn test_flow_owner_keeps_a_commit_s_first_refusal() {
+    let w = World::new();
+    let provider = w.provider.identity().public();
+    let held = Held::commit(
+        &serde_json::from_value::<Commit>(commit()).unwrap(),
+        &provider,
+    );
+    let of = [3; 32];
+    let (mut wallet, mut desk) = holding(&w, of, &held).await;
+    answer(
+        &w,
+        &mut desk,
+        1_000,
+        Kind::Refusal,
+        of,
+        json!({"code": "busy", "reason": "busy"}),
+    )
+    .await;
+    answer(
+        &w,
+        &mut desk,
+        1_000,
+        Kind::Refusal,
+        of,
+        json!({"code": "internal_error", "reason": "x"}),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    let kept = slot(&wallet, &of, Role::Refusal).await.unwrap();
+    assert_eq!(carried(&kept)["body"]["code"], json!("busy"));
+    assert_eq!(answers(&wallet).await, 1);
+}
+
+#[tokio::test]
+async fn test_flow_owner_consumes_an_answer_from_another_provider() {
+    let w = World::new();
+    // Held as sent to some other provider: this provider's answer is consumed.
+    let of = [2; 32];
+    let (mut wallet, mut desk) = holding(&w, of, &Held::status_request(&[9; 32])).await;
+    let msg_id = answer(
+        &w,
+        &mut desk,
+        1_000,
+        Kind::Status,
+        of,
+        status("pending", "created"),
+    )
+    .await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(answers(&wallet).await, 0);
+    assert!(!pair_kept(&w, &mut wallet, &msg_id).await);
+}
+
+#[tokio::test]
+async fn test_flow_owner_keeps_a_status_request_first_answer() {
+    let of = [8; 32];
+    let w = World::new();
+    let provider = w.provider.identity().public();
+    let (mut wallet, mut desk) = holding(&w, of, &Held::status_request(&provider)).await;
+    // A held status request takes only its first answer.
+    answer(
+        &w,
+        &mut desk,
+        1_000,
+        Kind::Refusal,
+        of,
+        json!({"code": "not_found", "reason": "no swap"}),
+    )
+    .await;
+    let second = answer(
+        &w,
+        &mut desk,
+        1_000,
+        Kind::Status,
+        of,
+        status("pending", "created"),
+    )
+    .await;
+    // A list answers no status request: it is consumed, with no pair.
+    let list = answer(&w, &mut desk, 1_000, Kind::List, of, json!({"swaps": []})).await;
+    wallet.receive(None).await.unwrap();
+    let first = slot(&wallet, &of, Role::Answer).await.unwrap();
+    assert_eq!(first.kind, "swap.refusal");
+    assert_eq!(answers(&wallet).await, 1);
+    assert!(pair_kept(&w, &mut wallet, &second).await);
+    assert!(!pair_kept(&w, &mut wallet, &list).await);
+}
+
+#[tokio::test]
+async fn test_flow_owner_keeps_a_list_page_for_its_list_request() {
+    let of = [6; 32];
+    let w = World::new();
+    let provider = w.provider.identity().public();
+    let (mut wallet, mut desk) = holding(&w, of, &Held::list_request(&provider)).await;
+    answer(&w, &mut desk, 1_000, Kind::List, of, json!({"swaps": []})).await;
+    // A contract answers no list request: it is consumed.
+    answer(&w, &mut desk, 1_000, Kind::Contract, of, contract()).await;
+    wallet.receive(None).await.unwrap();
+    assert_eq!(
+        slot(&wallet, &of, Role::Answer).await.unwrap().kind,
+        "swap.list"
+    );
+    assert_eq!(answers(&wallet).await, 1);
 }
 
 mod frames {

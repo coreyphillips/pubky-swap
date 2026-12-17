@@ -1,11 +1,23 @@
 //! The protocol as a Dispatch client runs it: the checks every received message passes, the
 //! kinds an app accepts, the `swap.swaps` collection, and the receive step.
 //!
-//! The receive step keeps each verified message, as swap spec Section 6 keeps messages, in
-//! the protocol's local store under [`INBOX_PREFIX`], keyed by its position in the inbox, and
-//! moves the cursor in the same batch. Within one generation a scan returns messages in feed
-//! order; across generations a reader orders them with the Dispatch client's
-//! `App::received_order` on the `generation` and `seq` each entry keeps (Dispatch spec 8.3). Acting on it (an owner recording a contract under its fence and
+//! The receive step keeps each verified message an owner sends (a commit or a request), as
+//! swap spec Section 6 keeps messages, in the protocol's local store under [`INBOX_PREFIX`],
+//! keyed by its position in the inbox, and moves the cursor in the same batch. Within one
+//! generation a scan returns messages in feed order; across generations a reader orders them
+//! with the Dispatch client's `App::received_order` on the `generation` and `seq` each entry
+//! keeps (Dispatch spec 8.3).
+//!
+//! A provider's answer is kept only when it answers a commit or request the owner holds
+//! (swap spec Section 6, "What the owner keeps from its inbox"): the owner registers each
+//! one it sends, or reads in a `swap.swaps` record, with [`hold`] before the commit or
+//! request can be answered, and the answer goes into one slot per role under
+//! [`ANSWER_PREFIX`]. The owner logic writes a slot into the swap's record, then empties it
+//! with [`take`], and [`release`] forgets a commit or request with its slots. An answer to
+//! nothing held is consumed with no processed pair (Dispatch spec 11), so what a provider
+//! sends grows nothing beyond one slot per role per held commit or request.
+//!
+//! Acting on it (an owner recording a contract under its fence and
 //! funding, a provider building a contract) belongs to the owner and provider logic that
 //! reads those entries; this crate gives them the rules, in [`crate::kinds`] and
 //! [`crate::record`].
@@ -22,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::collection;
-use crate::kinds::{self, Kind};
+use crate::kinds::{self, Commit, Dir, Kind, Status};
 use crate::record::KeptMessage;
 use crate::scopes::{is_own_root, permissions_for, SwapScope, PROTOCOL};
 
@@ -32,6 +44,181 @@ use crate::scopes::{is_own_root, permissions_for, SwapScope, PROTOCOL};
 /// change continues the sequence under the next generation, so a reader orders entries of
 /// different generations with `App::received_order` (Dispatch spec 8.3).
 pub const INBOX_PREFIX: &[u8] = b"inbox/";
+
+/// The local key prefix of the commits and requests the owner holds: `held/<hash>`, the
+/// message hash in lowercase hex, holding a [`Held`].
+pub const HELD_PREFIX: &[u8] = b"held/";
+
+/// The local key prefix of kept answers: `answer/<hash>/<role>`, `<hash>` naming what they
+/// answer as under [`HELD_PREFIX`], each holding a [`Received`], or nothing once [`take`]n.
+pub const ANSWER_PREFIX: &[u8] = b"answer/";
+
+/// What the owner holds: a commit or request whose answers it keeps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HeldKind {
+    /// A `swap.commit`.
+    Commit,
+    /// A `swap.status_request`.
+    StatusRequest,
+    /// A `swap.list_request`.
+    ListRequest,
+}
+
+/// A commit or request the owner holds (swap spec Section 6, "What the owner keeps from its
+/// inbox").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// What it is.
+    pub kind: HeldKind,
+    /// The provider it went to, base64url: only that identity's answers are kept.
+    pub provider: String,
+    /// A submarine commit's `payment_hash`: a status preimage that hashes to it is kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payment_hash: Option<String>,
+}
+
+impl Held {
+    /// A commit sent to `provider`, its `payment_hash` kept when its keys show a submarine
+    /// swap.
+    pub fn commit(commit: &Commit, provider: &[u8; 32]) -> Self {
+        Self {
+            kind: HeldKind::Commit,
+            provider: b64(provider),
+            payment_hash: (commit.dir() == Some(Dir::Submarine))
+                .then(|| commit.payment_hash.clone()),
+        }
+    }
+
+    /// A `swap.status_request` sent to `provider`.
+    pub fn status_request(provider: &[u8; 32]) -> Self {
+        Self {
+            kind: HeldKind::StatusRequest,
+            provider: b64(provider),
+            payment_hash: None,
+        }
+    }
+
+    /// A `swap.list_request` sent to `provider`.
+    pub fn list_request(provider: &[u8; 32]) -> Self {
+        Self {
+            kind: HeldKind::ListRequest,
+            provider: b64(provider),
+            payment_hash: None,
+        }
+    }
+}
+
+/// The slot a kept answer fills: at most one of each per held commit or request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    /// A commit's `swap.contract`, the first one.
+    Contract,
+    /// A commit's `swap.status` with the latest acceptance time.
+    Status,
+    /// A submarine commit's first `swap.status` carrying a preimage of its `payment_hash`.
+    Preimage,
+    /// A commit's `swap.refusal`, the first one.
+    Refusal,
+    /// A request's first answer, which closes it.
+    Answer,
+}
+
+impl Role {
+    fn as_str(self) -> &'static str {
+        match self {
+            Role::Contract => "contract",
+            Role::Status => "status",
+            Role::Preimage => "preimage",
+            Role::Refusal => "refusal",
+            Role::Answer => "answer",
+        }
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The local key of what the owner holds under the message hash `hash`.
+pub fn held_key(hash: &[u8; 32]) -> Vec<u8> {
+    [HELD_PREFIX, hex(hash).as_bytes()].concat()
+}
+
+/// The local key prefix of the answers kept for `hash`.
+pub fn answer_prefix(hash: &[u8; 32]) -> Vec<u8> {
+    [ANSWER_PREFIX, hex(hash).as_bytes(), b"/"].concat()
+}
+
+/// The local key of the answer kept for `hash` in `role`.
+pub fn answer_key(hash: &[u8; 32], role: Role) -> Vec<u8> {
+    [answer_prefix(hash).as_slice(), role.as_str().as_bytes()].concat()
+}
+
+/// The write that holds the commit or request whose message hash is `hash`, committed with
+/// `App::protocol_commit` before the message is queued, so no answer can come first.
+///
+/// # Errors
+///
+/// When `held` can't be serialized.
+pub fn hold(hash: &[u8; 32], held: &Held) -> Result<LocalWrite, serde_json::Error> {
+    Ok(LocalWrite::Put {
+        key: held_key(hash),
+        value: serde_json::to_vec(held)?,
+    })
+}
+
+/// The write that empties the slot `role` of `hash`, once the owner has written its answer
+/// into the swap's record or no longer needs it. The slot keeps an empty value, so a slot
+/// filled once stays filled and a later answer for it still changes nothing until
+/// [`release`]. It is for those slots: a later status replaces the [`Role::Status`] slot in
+/// place, so taking it could drop a newer status than the one written; that slot is emptied
+/// by [`release`].
+pub fn take(hash: &[u8; 32], role: Role) -> LocalWrite {
+    LocalWrite::Put {
+        key: answer_key(hash, role),
+        value: Vec::new(),
+    }
+}
+
+/// The writes that forget the commit or request `hash` and every answer kept for it: later
+/// answers to it are consumed with no effect.
+pub fn release(hash: &[u8; 32]) -> [LocalWrite; 2] {
+    [
+        LocalWrite::Delete {
+            key: held_key(hash),
+        },
+        LocalWrite::DeletePrefix {
+            prefix: answer_prefix(hash),
+        },
+    ]
+}
+
+/// Whether `preimage`, lowercase hex, hashes to `payment_hash` with SHA-256.
+fn preimage_matches(preimage: &str, payment_hash: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    if !preimage.len().is_multiple_of(2) || !preimage.is_ascii() {
+        return false;
+    }
+    let bytes: Option<Vec<u8>> = (0..preimage.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&preimage[i..i + 2], 16).ok())
+        .collect();
+    bytes.is_some_and(|b| hex(&Sha256::digest(b)) == payment_hash)
+}
+
+/// The outcome of a store read or write that failed: retried when the store may recover.
+fn store_failed<E>(error: E) -> Outcome
+where
+    StoreFailure: TryFrom<E>,
+{
+    match StoreFailure::try_from(error) {
+        Ok(failure) => Outcome::Retry(failure),
+        Err(_) => Outcome::Drop {
+            reason: "swap spec Section 6: the message can't be kept".into(),
+        },
+    }
+}
 
 /// A received message as the receive step keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +233,9 @@ pub struct Received {
     pub generation: u64,
     /// Its `seq` in that generation.
     pub seq: u64,
+    /// When the inbox accepted it, service time in Unix milliseconds.
+    #[serde(default)]
+    pub accepted_at_ms: u64,
 }
 
 /// Check a certificate's permissions against its swap scopes (swap spec Section 2): it holds
@@ -188,12 +378,18 @@ impl Protocol for SwapProtocol {
             },
             generation: message.generation,
             seq: message.seq,
+            accepted_at_ms: message.accepted_at_ms,
         };
         let Ok(value) = serde_json::to_vec(&received) else {
             return Outcome::Drop {
                 reason: "swap spec Section 6: the message can't be kept".into(),
             };
         };
+        if let Some(kind) = Kind::parse(&received.kind) {
+            if kind.sender() == SwapScope::SwapProvide {
+                return keep_answer(message, kind, &received, value, cx);
+            }
+        }
         let key = [
             INBOX_PREFIX,
             format!("{:020}/{:020}", message.generation, message.seq).as_bytes(),
@@ -201,12 +397,7 @@ impl Protocol for SwapProtocol {
         .concat();
         match cx.local(LocalWrite::Put { key, value }) {
             Ok(()) => Outcome::Apply(Effect::default()),
-            Err(error) => match StoreFailure::try_from(error) {
-                Ok(failure) => Outcome::Retry(failure),
-                Err(_) => Outcome::Drop {
-                    reason: "swap spec Section 6: the message can't be kept".into(),
-                },
-            },
+            Err(error) => store_failed(error),
         }
     }
 
@@ -226,6 +417,90 @@ impl Protocol for SwapProtocol {
     fn collections(&self) -> Vec<Collection> {
         vec![collection::collection()]
     }
+}
+
+/// Keep a provider's answer in the slots it fills for the commit or request its `refs[0]`
+/// names (swap spec Section 6, "What the owner keeps from its inbox"). An answer to nothing
+/// held, from another sender than the provider it went to, or of a kind that can't answer
+/// what is held, is consumed with no processed pair; one
+/// the slots already hold, or that a kept status with a later or equal acceptance time
+/// supersedes, keeps its pair and changes nothing.
+fn keep_answer(
+    message: &ReceivedMessage,
+    kind: Kind,
+    received: &Received,
+    value: Vec<u8>,
+    cx: &mut ReceiveContext<'_>,
+) -> Outcome {
+    // `check_body` refuses an answer without `refs[0]`.
+    let Some(of) = message.message.refs.first() else {
+        return Outcome::Drop {
+            reason: "swap spec Section 5: an answer without `refs[0]`".into(),
+        };
+    };
+    let held: Held = match cx.local_get(&held_key(of)) {
+        Ok(Some(bytes)) => match serde_json::from_slice(&bytes) {
+            Ok(held) => held,
+            Err(_) => {
+                return Outcome::Drop {
+                    reason: "swap spec Section 6: what the answer names can't be read".into(),
+                }
+            }
+        },
+        Ok(None) => return Outcome::Consume,
+        Err(error) => return store_failed(error),
+    };
+    // Only the provider the commit or request went to answers it (swap spec Section 6,
+    // "Verified on use"): another admitted sender can't fill its slots.
+    if held.provider != received.sender {
+        return Outcome::Consume;
+    }
+    let mut roles = Vec::with_capacity(2);
+    match (held.kind, kind) {
+        (HeldKind::Commit, Kind::Contract) => roles.push(Role::Contract),
+        (HeldKind::Commit, Kind::Refusal) => roles.push(Role::Refusal),
+        (HeldKind::Commit, Kind::Status) => {
+            roles.push(Role::Status);
+            let status = serde_json::from_value::<Status>(serde_json::Value::Object(
+                message.message.body.clone(),
+            ));
+            if let (
+                Ok(Status {
+                    preimage: Some(preimage),
+                    ..
+                }),
+                Some(payment_hash),
+            ) = (status, held.payment_hash.as_deref())
+            {
+                if preimage_matches(&preimage, payment_hash) {
+                    roles.push(Role::Preimage);
+                }
+            }
+        }
+        (HeldKind::StatusRequest, Kind::Status | Kind::Refusal)
+        | (HeldKind::ListRequest, Kind::List | Kind::Refusal) => roles.push(Role::Answer),
+        _ => return Outcome::Consume,
+    }
+    for role in roles {
+        let key = answer_key(of, role);
+        let replace = match cx.local_get(&key) {
+            Ok(None) => true,
+            // A later status replaces the kept one; an earlier or equal one changes nothing.
+            Ok(Some(kept)) if role == Role::Status => serde_json::from_slice::<Received>(&kept)
+                .map_or(true, |kept| kept.accepted_at_ms < received.accepted_at_ms),
+            Ok(Some(_)) => false,
+            Err(error) => return store_failed(error),
+        };
+        if replace {
+            if let Err(error) = cx.local(LocalWrite::Put {
+                key,
+                value: value.clone(),
+            }) {
+                return store_failed(error);
+            }
+        }
+    }
+    Outcome::Apply(Effect::default())
 }
 
 #[cfg(test)]
