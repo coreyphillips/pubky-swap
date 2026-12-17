@@ -422,6 +422,17 @@ fn kept_message(w: &World, kind: Kind, refs: Vec<[u8; 32]>, b: Value) -> Value {
     } else {
         (&w.provider, w.owner.identity().public(), "desk")
     };
+    kept_from(from, name, to, kind, refs, b)
+}
+
+fn kept_from(
+    from: &TestSigner,
+    name: &str,
+    to: [u8; 32],
+    kind: Kind,
+    refs: Vec<[u8; 32]>,
+    b: Value,
+) -> Value {
     let keys = from.identity().app_keys(name);
     let sender = Sender::of_app(from.identity().public(), &keys);
     let json = Message::new(kind.as_str(), sender, to, START_MS, refs, body(b))
@@ -628,10 +639,42 @@ async fn test_flow_owner_keeps_a_contract_carried_in_a_status() {
     );
     let of = [1; 32];
     let (mut wallet, mut desk) = holding(&w, of, &held).await;
-    // A contract that answers some other commit doesn't take the slot.
-    let mut other = status("in_transit", "lockup_pending");
-    other["contract"] = kept_message(&w, Kind::Contract, vec![[2; 32]], contract());
-    answer(&w, &mut desk, 1_000, Kind::Status, of, other).await;
+    // A carried message that isn't this commit's contract from its provider to its owner
+    // doesn't take the slot: one answering another commit, one of another kind, one from
+    // another sender, one to another recipient.
+    let owner = w.owner.identity().public();
+    let provider = w.provider.identity().public();
+    for carried in [
+        kept_message(&w, Kind::Contract, vec![[2; 32]], contract()),
+        kept_from(
+            &w.provider,
+            "desk",
+            owner,
+            Kind::Status,
+            vec![of],
+            status("in_transit", "lockup_pending"),
+        ),
+        kept_from(
+            &w.owner,
+            "wallet",
+            owner,
+            Kind::Contract,
+            vec![of],
+            contract(),
+        ),
+        kept_from(
+            &w.provider,
+            "desk",
+            provider,
+            Kind::Contract,
+            vec![of],
+            contract(),
+        ),
+    ] {
+        let mut other = status("in_transit", "lockup_pending");
+        other["contract"] = carried;
+        answer(&w, &mut desk, 1_000, Kind::Status, of, other).await;
+    }
     let mut with = status("in_transit", "lockup_pending");
     with["contract"] = kept_message(&w, Kind::Contract, vec![of], contract());
     answer(&w, &mut desk, 1_000, Kind::Status, of, with).await;
@@ -663,6 +706,9 @@ async fn test_flow_owner_keeps_a_contract_carried_in_a_status() {
         .unwrap()
     };
     assert_eq!(nested["refs"][0], json!(b64(&of)));
+    assert_eq!(nested["kind"], json!("swap.contract"));
+    assert_eq!(nested["from"]["identity"], json!(pubky_id(&provider)));
+    assert_eq!(nested["to"], json!(pubky_id(&owner)));
 }
 
 #[tokio::test]

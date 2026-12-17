@@ -262,13 +262,13 @@ pub fn hold_from_record(json: &[u8], app_id: &[u8; 16]) -> Option<LocalWrite> {
     hold(&commit.hash, &held).ok()
 }
 
-/// Whether the contract `kept` carries is a valid contract from `provider` that answers the
-/// commit `of`.
-fn contract_answers(kept: &KeptMessage, of: &[u8; 32], provider: &str) -> bool {
+/// Whether the contract `kept` carries is a valid contract from `provider` to `owner` that
+/// answers the commit `of`.
+fn contract_answers(kept: &KeptMessage, of: &[u8; 32], provider: &str, owner: &[u8; 32]) -> bool {
     unb64(&kept.msg)
         .ok()
         .and_then(|json| Chained::<Contract>::parse(&json).ok())
-        .is_some_and(|c| c.refs.first() == Some(of) && b64(&c.from) == provider)
+        .is_some_and(|c| c.refs.first() == Some(of) && b64(&c.from) == provider && &c.to == owner)
 }
 
 /// The outcome of a store read or write that failed: retried when the store may recover.
@@ -553,7 +553,7 @@ fn keep_answer(
                     && status
                         .contract
                         .as_ref()
-                        .is_some_and(|c| contract_answers(c, of, &held.provider))
+                        .is_some_and(|c| contract_answers(c, of, &held.provider, &cx.identity()))
                 {
                     roles.push(Role::Contract);
                 }
