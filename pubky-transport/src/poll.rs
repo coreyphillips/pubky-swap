@@ -214,6 +214,21 @@ impl<M: 'static> PeerInbox<M> {
         self.stats.clone()
     }
 
+    /// Spread initial homeserver resolutions over up to ten seconds. An explicit wake
+    /// still jumps the queue, and a message immediately restores active polling.
+    pub(crate) fn stagger_follows(&mut self, peers: Vec<String>) {
+        if peers.is_empty() {
+            return;
+        }
+        let spacing = Duration::from_millis(100).min(Duration::from_secs(10) / peers.len() as u32);
+        let now = Instant::now();
+        for (index, peer) in peers.into_iter().enumerate() {
+            let mut poll = PeerPoll::new(now, Duration::ZERO);
+            poll.due += spacing * index as u32;
+            self.peers.insert(peer, poll);
+        }
+    }
+
     /// The next batch, as soon as any peer's poll completes with something new.
     ///
     /// Cancel-safe: a completed poll is only taken from the in-flight set on the way out, so
@@ -799,6 +814,31 @@ mod tests {
                 assert!(new.requests("slow") >= 4 && stats.timed_out_polls >= 4);
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn initial_follow_polls_are_spaced_but_the_doorbell_is_immediate() {
+        let peers: Vec<_> = (0..100).map(|n| n.to_string()).collect();
+        let fake = Fake::new(
+            peers
+                .iter()
+                .map(|peer| (peer.as_str(), Behaviour::Messages(vec![])))
+                .collect(),
+        );
+        let waker = Arc::new(PollWaker::default());
+        let mut inbox = fake.inbox(PollConfig::default(), waker.clone());
+        inbox.stagger_follows(peers.clone());
+        let _ = tokio::time::timeout(Duration::from_millis(950), inbox.recv()).await;
+        assert_eq!(peers.iter().filter(|p| fake.requests(p) > 0).count(), 10);
+
+        fake.say("99");
+        waker.wake("99");
+        let batch = tokio::time::timeout(Duration::from_millis(60), inbox.recv())
+            .await
+            .unwrap();
+        assert_eq!(batch.peer, "99");
+        let _ = tokio::time::timeout(Duration::from_secs(10), inbox.recv()).await;
+        assert!(peers.iter().all(|p| fake.requests(p) > 0));
     }
 
     /// A peer woken by the doorbell skips the backoff it built up while quiet.

@@ -20,6 +20,8 @@ pub(crate) type SharedDescriptors = Arc<RwLock<DescriptorBook>>;
 pub(crate) struct DescriptorBook {
     last_seq: u64,
     published: Option<Descriptor>,
+    /// Only a successful inspection can tell the dashboard to offer identity setup.
+    pub(crate) setup_required: bool,
 }
 
 #[cfg_attr(not(feature = "paykit"), allow(dead_code))]

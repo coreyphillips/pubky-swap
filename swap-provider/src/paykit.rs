@@ -70,6 +70,7 @@ pub(crate) fn spawn_descriptor_publisher(
     let cap = cap.clone();
     let owner = cap.provider().to_string();
     tokio::spawn(async move {
+        let mut client = paykit_identity::DescriptorClient::default();
         let mut writer: Option<(paykit_identity::DescriptorWriter, Instant)> = None;
         let mut checked: Option<Instant> = None;
         let mut backoff = POLL;
@@ -95,7 +96,7 @@ pub(crate) fn spawn_descriptor_publisher(
             }
             let attempt = async {
                 if writer.is_none() {
-                    let session = paykit_identity::DescriptorWriter::sign_in(&secret).await?;
+                    let session = client.sign_in(&secret).await?;
                     writer = Some((session, Instant::now()));
                 }
                 let (session, _) = writer.as_ref().expect("signed in above");
@@ -119,6 +120,21 @@ pub(crate) fn spawn_descriptor_publisher(
                 .unwrap_or_else(|_| {
                     Err(anyhow::anyhow!("no answer within {}s", ATTEMPT.as_secs()))
                 });
+            // Setup requires an explicit publication by the operator. Check periodically
+            // for it without treating an unconfigured identity as a failed network request.
+            let setup_required = outcome
+                .as_ref()
+                .is_err_and(|e| e.is::<paykit_identity::SetupRequired>());
+            let was_required =
+                std::mem::replace(&mut book.write().await.setup_required, setup_required);
+            if setup_required {
+                if !was_required {
+                    info!("Paykit discovery is inactive. Run swap-provider --paykit-setup once to enable it.");
+                }
+                backoff = POLL;
+                sleep(DELEGATION_CHECK).await;
+                continue;
+            }
             match outcome {
                 Ok(published) => {
                     if let (Some(descriptor), Some(current)) = (published, &describe) {

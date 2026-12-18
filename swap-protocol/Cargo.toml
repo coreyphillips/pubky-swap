@@ -17,6 +17,9 @@ pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev =
 pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "de85a1f3da1438e8ffa9027d288c789ae12a8497" }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# Already in the graph through pubky-dispatch-core: checks a status preimage against the
+# commit's `payment_hash`.
+sha2 = "0.11"
 
 [dev-dependencies]
 # End-to-end tests run on the client's in-process Dispatch (`testing`), as paykit-sdk's do: the

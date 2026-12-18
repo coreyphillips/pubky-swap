@@ -14,6 +14,6 @@ pub mod signer;
 
 pub use client::SwapProtocol;
 pub use kinds::{Kind, Sats};
-pub use record::{merge, SwapRecord};
+pub use record::{merge, merge_change, SwapRecord};
 pub use scopes::{SwapScope, PROTOCOL};
 pub use signer::SwapSignerProtocol;
