@@ -227,6 +227,45 @@ pub async fn sign_in_and_setup(
     setup(&session, &identity, generation).await
 }
 
+/// The owner must publish the authorization or register this app before discovery can start.
+#[derive(Debug)]
+pub struct SetupRequired;
+
+impl std::fmt::Display for SetupRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Paykit discovery needs setup. Run swap-provider --paykit-setup once.")
+    }
+}
+
+impl std::error::Error for SetupRequired {}
+
+/// Share one resolver and HTTP pool across setup checks and subsequent sign-ins.
+#[derive(Default)]
+pub struct DescriptorClient {
+    client: Option<pubky::Pubky>,
+}
+
+impl DescriptorClient {
+    /// A failed client build is retried on the next check.
+    pub async fn sign_in(&mut self, identity_secret: &[u8; 32]) -> Result<DescriptorWriter> {
+        let client = match &self.client {
+            Some(client) => client,
+            None => self
+                .client
+                .insert(pubky::Pubky::new().context("build a Pubky client")?),
+        };
+        let generation = inspect(&client.public_storage(), identity_secret)
+            .await?
+            .descriptor_generation()?;
+        let session = client
+            .signer(Keypair::from_secret(identity_secret))
+            .signin(pubky::ClientId::new(APP_ID).map_err(|e| anyhow!("{e}"))?)
+            .await
+            .context("sign in to the homeserver")?;
+        Ok(DescriptorWriter::with_session(session, generation))
+    }
+}
+
 /// Writes this app's Capability Descriptor file under a signed-in session.
 ///
 /// It signs in only once the identity's Paykit records are published and match what it derives,
@@ -238,25 +277,7 @@ pub struct DescriptorWriter {
 
 impl DescriptorWriter {
     pub async fn sign_in(identity_secret: &[u8; 32]) -> Result<Self> {
-        let inspection = inspect_published(identity_secret).await?;
-        let generation = match inspection.generation {
-            Some(generation) if inspection.is_healthy() => generation,
-            _ => bail!(
-                "the Paykit identity is not set up ({inspection:?}); run swap-provider \
-                 --paykit-setup"
-            ),
-        };
-        let identity = Keypair::from_secret(identity_secret);
-        let session = pubky::Pubky::new()
-            .context("build a Pubky client")?
-            .signer(identity)
-            .signin(pubky::ClientId::new(APP_ID).map_err(|e| anyhow!("{e}"))?)
-            .await
-            .context("sign in to the homeserver")?;
-        Ok(Self {
-            session,
-            generation,
-        })
+        DescriptorClient::default().sign_in(identity_secret).await
     }
 
     /// A writer for `generation` on a session the caller has already signed in. Unlike
@@ -453,6 +474,17 @@ pub enum DelegationState {
 }
 
 impl Inspection {
+    fn descriptor_generation(&self) -> Result<u64> {
+        let generation = self.generation.ok_or(SetupRequired)?;
+        if !self.routing_key_matches {
+            bail!("the Paykit routing key at generation {generation} does not match this identity. Run swap-provider --doctor");
+        }
+        if !self.is_healthy() {
+            return Err(SetupRequired.into());
+        }
+        Ok(generation)
+    }
+
     /// Whether the App Registry and the authorization are in place, which a descriptor needs.
     /// The delegation is not part of it: whoever writes a descriptor writes the delegation first.
     pub fn is_healthy(&self) -> bool {
@@ -570,6 +602,35 @@ mod tests {
     use super::*;
 
     const SECRET: [u8; 32] = [7; 32];
+
+    #[test]
+    fn only_missing_setup_prompts_for_publication() {
+        let mut inspection = Inspection {
+            generation: None,
+            routing_key_matches: false,
+            app_registered: false,
+            registry_matches: false,
+            delegation: DelegationState::Missing,
+        };
+        assert!(inspection
+            .descriptor_generation()
+            .unwrap_err()
+            .is::<SetupRequired>());
+        inspection.generation = Some(2);
+        assert!(!inspection
+            .descriptor_generation()
+            .unwrap_err()
+            .is::<SetupRequired>());
+        inspection.routing_key_matches = true;
+        assert!(inspection
+            .descriptor_generation()
+            .unwrap_err()
+            .is::<SetupRequired>());
+        inspection.app_registered = true;
+        inspection.registry_matches = true;
+        // A missing delegation can be repaired by the writer itself.
+        assert_eq!(inspection.descriptor_generation().unwrap(), 2);
+    }
 
     fn authorization(generation: u64) -> PaykitNoiseKeyAuthorization {
         let keys = GenerationKeys::derive(&SECRET, generation).unwrap();
