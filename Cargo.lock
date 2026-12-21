@@ -2045,7 +2045,7 @@ dependencies = [
  "libc",
  "percent-encoding",
  "pin-project-lite",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "tokio",
  "tower-service",
  "tracing",
@@ -3014,7 +3014,7 @@ dependencies = [
  "pin-project-lite",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "thiserror 2.0.18",
  "tokio",
  "tokio-stream",
@@ -3057,7 +3057,7 @@ checksum = "4dc50afea61aff926e150a36c31f06094608848e114a3fe667d76ec233163b1c"
 dependencies = [
  "cfg_aliases",
  "libc",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "tracing",
  "windows-sys 0.61.2",
 ]
@@ -3881,7 +3881,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=de85a1f3da1438e8ffa9027d288c789ae12a8497#de85a1f3da1438e8ffa9027d288c789ae12a8497"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=a3483273ac9b09e792c84626b4424f3a20bcf634#a3483273ac9b09e792c84626b4424f3a20bcf634"
 dependencies = [
  "blake3",
  "bytes",
@@ -3904,7 +3904,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=de85a1f3da1438e8ffa9027d288c789ae12a8497#de85a1f3da1438e8ffa9027d288c789ae12a8497"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=a3483273ac9b09e792c84626b4424f3a20bcf634#a3483273ac9b09e792c84626b4424f3a20bcf634"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3923,7 +3923,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=de85a1f3da1438e8ffa9027d288c789ae12a8497#de85a1f3da1438e8ffa9027d288c789ae12a8497"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=a3483273ac9b09e792c84626b4424f3a20bcf634#a3483273ac9b09e792c84626b4424f3a20bcf634"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -4045,7 +4045,7 @@ dependencies = [
  "quinn-udp",
  "rustc-hash",
  "rustls",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
@@ -4083,7 +4083,7 @@ dependencies = [
  "cfg_aliases",
  "libc",
  "once_cell",
- "socket2 0.5.10",
+ "socket2 0.6.4",
  "tracing",
  "windows-sys 0.60.2",
 ]
