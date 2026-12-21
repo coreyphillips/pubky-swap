@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tracing::{debug, warn};
 
+mod follows;
 mod inbox;
 mod journal;
 pub mod outbox;
@@ -574,9 +575,14 @@ impl Transport {
     /// Persist peer registration before scheduling its first poll.
     pub fn register_peer(&self, peer: &str, pinned: bool) -> Result<()> {
         let peer = canonical_pubky(peer)?;
-        self.inboxes.register(&peer, pinned)?;
-        self.known_peers.touch_or_add(peer.clone(), pinned);
+        self.track_peer(&peer, pinned)?;
         self.poll_waker.wake(&peer);
+        Ok(())
+    }
+
+    fn track_peer(&self, peer: &str, pinned: bool) -> Result<()> {
+        self.inboxes.register(peer, pinned)?;
+        self.known_peers.touch_or_add(peer.to_owned(), pinned);
         Ok(())
     }
 
@@ -656,17 +662,14 @@ impl Transport {
     /// record under the follower's own homeserver, so there is no reverse "who follows me"
     /// lookup here; finding inbound followers needs an external indexer (e.g. Nexus).
     pub async fn discover_peers(&self) -> Result<Vec<String>> {
-        let followed = self
-            .messenger
-            .get_followed_users()
-            .await
-            .map_err(|e| TransportError::Messenger(format!("get followed users: {e}")))?;
-        let mut discovered = Vec::new();
-        for user in followed {
-            // Operator-curated follows are pinned: polled, but not idle-reaped.
-            self.register_peer(&user.pubky, true)?;
-            discovered.push(user.pubky);
+        let storage = pubky_messenger::pubky::PublicStorage::new()
+            .map_err(|e| TransportError::Messenger(format!("create follow client: {e}")))?;
+        let discovered = follows::list(&storage, self.messenger.public_key().into()).await?;
+        for peer in &discovered {
+            // Following a peer does not mean they just sent a message.
+            self.track_peer(peer, true)?;
         }
+        self.poll_waker.changed();
         Ok(discovered)
     }
 
@@ -729,7 +732,7 @@ impl Transport {
     ) -> PeerInbox<Inbound<M>> {
         let peers = self.known_peers.clone();
         let transport = self.clone();
-        PeerInbox::new(
+        let mut inbox = PeerInbox::new(
             config,
             Box::new(move || peers.all()),
             Box::new(move |peer| {
@@ -752,7 +755,16 @@ impl Transport {
                 })
             }),
             self.poll_waker.clone(),
-        )
+        );
+        let quiet = self
+            .inboxes
+            .registered()
+            .into_iter()
+            .filter(|(peer, pinned)| *pinned && !self.inboxes.has_pending(peer))
+            .map(|(peer, _)| peer)
+            .collect();
+        inbox.stagger_follows(quiet);
+        inbox
     }
 
     /// Persist the handled outcome before releasing this message's delivery lease.

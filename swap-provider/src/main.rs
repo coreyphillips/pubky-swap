@@ -415,7 +415,9 @@ async fn main() -> anyhow::Result<()> {
         let mut report = swap_provider::preflight::diagnose(&config).await;
         // Doctor only: the status API runs `diagnose` per request, and this is a network read.
         #[cfg(feature = "paykit")]
-        swap_provider::paykit::check(&config, &mut report).await;
+        if config.homeserver {
+            swap_provider::paykit::check(&config, &mut report).await;
+        }
         print!("{}", report.render());
         // A non-zero exit is what makes this usable from a health check or a container's
         // readiness probe, rather than something a person has to read.

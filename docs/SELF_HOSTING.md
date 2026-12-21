@@ -171,6 +171,12 @@ The config file key is `homeserver = false`.
 
 ## Set up the Paykit identity
 
+Paykit discovery is optional. Without the records below, you can still share your pubky
+directly. An execution-capable provider with homeserver access reports
+`paykit_setup_required: true` in `/status` when it finds the authorization or registration
+missing. It logs the setup instruction once and rechecks after a minute. Publishing the records
+does not require a restart. A failed lookup or a mismatched routing key is a separate error.
+
 A provider becomes a Paykit peer by publishing three records on its homeserver, once:
 
 - an App Registry entry for `pubky-swap`, at `/pub/paykit/v0/app-registry.json`;

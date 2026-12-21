@@ -658,6 +658,7 @@ mod tests {
             accepted: AtomicUsize,
             open: AtomicUsize,
             requests: AtomicUsize,
+            storage_paths: Mutex<Vec<String>>,
             in_flight: AtomicUsize,
             peak_in_flight: AtomicUsize,
         }
@@ -848,6 +849,10 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 counters.in_flight.fetch_sub(1, Ordering::SeqCst);
                 let path = request_line.split(' ').nth(1).unwrap_or_default();
+                // The SDK may probe /info once before picking the storage URL format.
+                if path != "/info" {
+                    counters.storage_paths.lock().unwrap().push(path.to_owned());
+                }
                 let reply = match files.lock().unwrap().get(path) {
                     Some(Reply::Body(body)) => Some(Some(("200 OK", body.clone()))),
                     Some(Reply::Error(body)) => {
@@ -893,6 +898,37 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
             false
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn a_hundred_follows_need_one_listing_and_no_profile_requests() {
+            let server = Homeserver::start().await;
+            let mut builder = PubkyHttpClient::builder();
+            builder.pkarr(|pkarr| {
+                *pkarr = pkarr_builder(&server.dht.bootstrap);
+                pkarr
+            });
+            let storage =
+                pubky_session::Pubky::with_client(builder.build().unwrap()).public_storage();
+            let owner = server.owner.parse().unwrap();
+            let peers: Vec<_> = (0..100)
+                .map(|_| Keypair::random().public_key().to_z32())
+                .collect();
+            let body = peers
+                .iter()
+                .map(|key| format!("pubky://{}/pub/pubky.app/follows/{key}\n", server.owner))
+                .collect::<String>();
+            let path = "/pub/pubky.app/follows/?shallow";
+            server
+                .files
+                .lock()
+                .unwrap()
+                .insert(path.into(), Reply::Body(body.into_bytes()));
+            assert_eq!(crate::follows::list(&storage, owner).await.unwrap(), peers);
+            assert_eq!(
+                server.counters.storage_paths.lock().unwrap().as_slice(),
+                [path]
+            );
         }
 
         #[tokio::test(flavor = "multi_thread")]

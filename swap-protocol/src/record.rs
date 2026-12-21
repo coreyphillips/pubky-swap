@@ -1,7 +1,8 @@
 //! A swap's record in `swap.swaps` and the merge of two of its versions (swap spec Section 6).
 //!
 //! Every write is compare-and-swap on the version read. On `409 conflict` the app merges its
-//! change into the stored record with [`merge`] and writes again. The members that decide
+//! change into the stored record with [`merge_change`], naming the version it read, and
+//! writes again. The members that decide
 //! whether anything was or can be funded are set once or, once `true`, never change.
 
 use serde::{Deserialize, Serialize};
@@ -358,7 +359,8 @@ fn same<T: PartialEq>(member: &'static str, stored: &T, mine: &T) -> Result<(), 
 ///   it out (a funding txid, save the same one on a reverse swap; a claim txid on a reverse
 ///   swap; a preimage on a submarine one; `uploaded` or `recovered: true`, on either side);
 /// - members this version doesn't know are kept, the stored value first;
-/// - `state` and `detail` come from the later `state_at`;
+/// - `state` and `detail` come from the later `state_at`, the written record's on the same
+///   one, so `mine` must carry a status only when it brings a new one ([`merge_change`]);
 /// - each txid in `observed` is kept once seen, the stored one first; a replaced transaction
 ///   giving way to the one that confirmed is the caller's, which knows the chain; `preimage`
 ///   is set once.
@@ -367,6 +369,34 @@ fn same<T: PartialEq>(member: &'static str, stored: &T, mine: &T) -> Result<(), 
 ///
 /// [`SetOnceConflict`] naming the member.
 pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOnceConflict> {
+    merge_inner(stored, mine)
+}
+
+/// [`merge`] for a write built on the version `read` that met a newer `stored` one on
+/// `409 conflict`: a status `mine` carries over unchanged from `read` is no new status, so it
+/// can't replace one `stored` accepted at the same time.
+///
+/// # Errors
+///
+/// [`SetOnceConflict`] naming the member.
+pub fn merge_change(
+    read: &SwapRecord,
+    stored: &SwapRecord,
+    mine: &SwapRecord,
+) -> Result<SwapRecord, SetOnceConflict> {
+    let carried =
+        mine.state == read.state && mine.detail == read.detail && mine.state_at == read.state_at;
+    if !carried {
+        return merge_inner(stored, mine);
+    }
+    let mut change = mine.clone();
+    change.state = None;
+    change.detail = None;
+    change.state_at = None;
+    merge_inner(stored, &change)
+}
+
+fn merge_inner(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOnceConflict> {
     same("v", &stored.v, &mine.v)?;
     same("provider", &stored.provider, &mine.provider)?;
     same("dir", &stored.dir, &mine.dir)?;
@@ -483,11 +513,15 @@ pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOn
         )
     };
     let at = |r: &SwapRecord| r.state_at.as_deref().and_then(|s| parse_rfc3339(s).ok());
-    let (state, detail, state_at) = if at(mine) > at(stored) {
-        (mine.state, mine.detail, mine.state_at.clone())
-    } else {
-        (stored.state, stored.detail, stored.state_at.clone())
-    };
+    // On the same time the write being merged wins, as the receive step keeps the later of
+    // two statuses accepted together: `mine` carries a status only when it brings a new one
+    // (`merge_change`).
+    let (state, detail, state_at) =
+        if at(mine) > at(stored) || (at(mine).is_some() && at(mine) == at(stored)) {
+            (mine.state, mine.detail, mine.state_at.clone())
+        } else {
+            (stored.state, stored.detail, stored.state_at.clone())
+        };
     let unfunded_alone = |r: &SwapRecord| r.unfunded && !r.timed_out;
     // The post-timeout `unfunded` and `timed_out` pair is written only on a record with no
     // funding txid recorded (swap spec Section 6, Final): merged over one, it is dropped.
@@ -1268,6 +1302,46 @@ pub(crate) mod tests {
             request: None,
         });
         assert_eq!(merge(&stored, &mine).map(|r| r.refusal), Ok(None));
+    }
+
+    #[test]
+    fn test_record_merge_takes_the_written_status_on_the_same_time() {
+        let mut stored = base();
+        stored.state = Some(State::InTransit);
+        stored.state_at = Some("2026-12-11T12:00:00.000Z".into());
+        let mut mine = base();
+        mine.state = Some(State::Delivered);
+        mine.state_at = Some("2026-12-11T12:00:00Z".into());
+        assert_eq!(
+            merge(&stored, &mine).map(|r| r.state),
+            Ok(Some(State::Delivered))
+        );
+        // A write with no status of its own keeps the stored one.
+        assert_eq!(
+            merge(&stored, &base()).map(|r| r.state),
+            Ok(Some(State::InTransit))
+        );
+    }
+
+    #[test]
+    fn test_record_merge_change_keeps_a_newer_status_over_a_carried_one() {
+        let at = Some("2026-12-11T12:00:00.000Z".to_string());
+        let mut read = base();
+        read.state = Some(State::InTransit);
+        read.state_at.clone_from(&at);
+        let mut stored = read.clone();
+        stored.state = Some(State::Delivered);
+        // A funding write built on `read` carries its status over unchanged.
+        let mut funding = read.clone();
+        funding.observed.funding_txid = Some("ab".repeat(32));
+        let merged = merge_change(&read, &stored, &funding).unwrap();
+        assert_eq!(merged.state, Some(State::Delivered));
+        assert!(merged.observed.funding_txid.is_some());
+        // A write that brings a new status at the same time still wins.
+        let mut status = read.clone();
+        status.state = Some(State::Failed);
+        let merged = merge_change(&read, &stored, &status).unwrap();
+        assert_eq!(merged.state, Some(State::Failed));
     }
 
     #[test]

@@ -433,6 +433,7 @@ async fn status(Extract(api): Extract<Api>, headers: axum::http::HeaderMap) -> R
         "capable": api.state.ready.load(Ordering::Relaxed),
         // False when the daemon runs without a Pubky homeserver: iroh requests only, no DMs.
         "homeserver": api.state.config.homeserver,
+        "paykit_setup_required": api.state.descriptor.read().await.setup_required,
         "directions": directions,
         "in_flight": api.state.risk.in_flight(),
         "committed_sat": api.state.risk.committed_sat(),
