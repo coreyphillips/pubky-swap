@@ -886,6 +886,22 @@ pub enum RefusalCode {
     RetentionExpired,
 }
 
+impl RefusalCode {
+    /// Whether a refusal of a commit with this code shows the commit made no swap, so it goes
+    /// into the record's `refusal` (swap spec Section 6). After any other, the owner asks
+    /// with `swap.status_request`.
+    pub fn made_no_swap(self) -> bool {
+        matches!(
+            self,
+            RefusalCode::LiquidityUnavailable
+                | RefusalCode::RateLimited
+                | RefusalCode::AccessDenied
+                | RefusalCode::Busy
+                | RefusalCode::InvalidDestination
+        )
+    }
+}
+
 /// The body of `swap.refusal`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Refusal {

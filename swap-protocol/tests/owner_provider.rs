@@ -21,8 +21,8 @@ use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{json, Map, Value};
 use swap_protocol::client::{
-    answer_key, answer_prefix, held_key, hold, release, take, Held, Received, Role, ANSWER_PREFIX,
-    INBOX_PREFIX,
+    answer_key, answer_prefix, end_restore, held_key, hold, release, take, Held, Received, Role,
+    ANSWER_PREFIX, INBOX_PREFIX, RESTORED_KEY,
 };
 use swap_protocol::kinds::{
     check_contract, uuid_bytes, ChainKind, Chained, Commit, Contract, Kind, Quote,
@@ -98,7 +98,13 @@ impl World {
             cursor_defer_ms: MAX_CURSOR_DEFER_MS,
             ..AppConfig::default()
         };
-        App::join(env, Arc::new(SwapProtocol), config, request)
+        // The wallet runs the owner's protocol, as a real one does, against a provider's.
+        let protocol = if scope == "swap" {
+            SwapProtocol::owner(|_| Vec::new())
+        } else {
+            SwapProtocol::new()
+        };
+        App::join(env, Arc::new(protocol), config, request)
             .await
             .map_err(|e| e.to_string())
     }
@@ -858,7 +864,7 @@ async fn test_flow_second_device_holds_a_commit_from_the_swap_record() {
 }
 
 #[tokio::test]
-async fn test_flow_owner_keeps_a_commit_s_first_refusal() {
+async fn test_flow_owner_keeps_the_latest_refusal_until_one_shows_no_swap() {
     let w = World::new();
     let provider = w.provider.identity().public();
     let held = Held::commit(
@@ -867,28 +873,71 @@ async fn test_flow_owner_keeps_a_commit_s_first_refusal() {
     );
     let of = [3; 32];
     let (mut wallet, mut desk) = holding(&w, of, &held).await;
-    answer(
-        &w,
-        &mut desk,
-        1_000,
-        Kind::Refusal,
-        of,
-        json!({"code": "busy", "reason": "busy"}),
-    )
-    .await;
-    answer(
-        &w,
-        &mut desk,
-        1_000,
-        Kind::Refusal,
-        of,
-        json!({"code": "internal_error", "reason": "x"}),
-    )
-    .await;
-    wallet.receive(None).await.unwrap();
-    let kept = slot(&wallet, &of, Role::Refusal).await.unwrap();
-    assert_eq!(carried(&kept)["body"]["code"], json!("busy"));
-    assert_eq!(answers(&wallet).await, 1);
+    // The latest one, until one shows the commit made no swap: that one stays for the record.
+    for (code, reason, kept) in [
+        ("internal_error", "first", "first"),
+        ("internal_error", "second", "second"),
+        ("busy", "third", "third"),
+        ("internal_error", "fourth", "third"),
+        ("rate_limited", "fifth", "third"),
+    ] {
+        let body = json!({"code": code, "reason": reason});
+        answer(&w, &mut desk, 1_000, Kind::Refusal, of, body).await;
+        wallet.receive(None).await.unwrap();
+        let slot = slot(&wallet, &of, Role::Refusal).await.unwrap();
+        assert_eq!(carried(&slot)["body"]["reason"], json!(kept));
+        assert_eq!(answers(&wallet).await, 1);
+    }
+}
+
+#[tokio::test]
+async fn test_flow_restore_marks_its_commits_until_they_are_withdrawn() {
+    let w = World::new();
+    let mut wallet = w.owner_app().await;
+    let id = wallet.app_id();
+    assert_eq!(
+        wallet.protocol_get("swap", RESTORED_KEY).await.unwrap(),
+        None
+    );
+    let of = [3; 32];
+    let held = Held::status_request(&w.provider.identity().public());
+    wallet
+        .protocol_commit("swap", &[hold(&of, &held).unwrap()])
+        .await
+        .unwrap();
+    let backup = wallet.backup_layered().await.unwrap();
+    drop(wallet);
+
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let env = || {
+        let transport = Arc::clone(&w.router) as Arc<dyn Transport>;
+        w.owner.env_with(Arc::clone(&store), transport)
+    };
+    let swap = || Arc::new(SwapProtocol::owner(|_| Vec::new()));
+    let restored = App::restore(env(), swap(), AppConfig::default(), &backup)
+        .await
+        .unwrap();
+    // Stopped right after the restore committed: the load still sees it, beside the layer.
+    drop(restored);
+    let mut app = App::load(env(), swap(), AppConfig::default(), id)
+        .await
+        .unwrap();
+    assert!(app
+        .protocol_get("swap", RESTORED_KEY)
+        .await
+        .unwrap()
+        .is_some());
+    assert!(app
+        .protocol_get("swap", &held_key(&of))
+        .await
+        .unwrap()
+        .is_some());
+    app.protocol_commit("swap", &[end_restore()]).await.unwrap();
+    drop(app);
+    let app = App::load(env(), swap(), AppConfig::default(), id)
+        .await
+        .unwrap();
+    assert_eq!(app.protocol_get("swap", RESTORED_KEY).await.unwrap(), None);
 }
 
 #[tokio::test]

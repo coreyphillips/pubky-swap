@@ -1,8 +1,8 @@
 //! A swap's record in `swap.swaps` and the merge of two of its versions (swap spec Section 6).
 //!
 //! Every write is compare-and-swap on the version read. On `409 conflict` the app merges its
-//! change into the stored record with [`merge_change`], naming the version it read, and
-//! writes again. The members that decide
+//! change into the stored record with [`merge_change`], saying whether it brings a status,
+//! and writes again. The members that decide
 //! whether anything was or can be funded are set once or, once `true`, never change.
 
 use serde::{Deserialize, Serialize};
@@ -298,6 +298,27 @@ fn kept_hash(kept: &KeptMessage) -> Option<String> {
     unb64(&kept.msg).ok().map(|bytes| hash_text(&bytes))
 }
 
+/// Whether the full messages `side` holds are the ones `compacted` hashed: a different
+/// quote, commit or contract is a change to a set-once member. A contract the compaction has
+/// none of is the caller's to judge, and a message whose bytes don't decode matches nothing.
+fn full_side_matches(side: &SwapRecord, compacted: &Compacted) -> Result<(), SetOnceConflict> {
+    let differs = |h: Option<String>, want: &String| h.as_ref() != Some(want);
+    let quote = side.quote.as_deref();
+    if quote.is_some_and(|q| differs(frame_hash(q), &compacted.quote)) {
+        return Err(SetOnceConflict("quote"));
+    }
+    let commit = side.commit.as_ref();
+    if commit.is_some_and(|k| differs(kept_hash(k), &compacted.commit)) {
+        return Err(SetOnceConflict("commit"));
+    }
+    if let (Some(kept), Some(want)) = (&side.contract, &compacted.contract) {
+        if differs(kept_hash(kept), want) {
+            return Err(SetOnceConflict("contract"));
+        }
+    }
+    Ok(())
+}
+
 /// A merge that would change a member set once. The app doesn't apply the write: it stops
 /// acting on the swap and tells the user (swap spec Section 6, Several devices).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,9 +371,12 @@ fn same<T: PartialEq>(member: &'static str, stored: &T, mine: &T) -> Result<(), 
 ///   one only, and none when the merge adds a contract, or evidence that rules out a stored
 ///   timeout pair; the app sets it again once it re-reads the merged record and every
 ///   condition holds; a compacted result keeps either side's `final_at`, and a compaction
-///   merged onto a record that isn't final, that this merge makes not final, or that holds
-///   another `final_at`, is stale and dropped: the merge keeps the stored messages; a stale
-///   one holding a contract the stored record lacks is a [`SetOnceConflict`] on `compacted`;
+///   merged onto a record that isn't final, that this merge makes not final, that holds
+///   another `final_at`, or that holds a refusal the compaction has none of, is stale and
+///   dropped: the merge keeps the stored messages; a stale one that hashed another quote,
+///   commit or contract than the stored one still conflicts on that member, and one holding
+///   a contract the stored record lacks, or the only refusal of a swap with no contract, is
+///   a [`SetOnceConflict`] on `compacted`;
 /// - `funding_started`, `uploaded`, `unfunded`, `failed_back` and `user_resolved`, once
 ///   `true`, stay `true`; `timed_out` too, but never joins an `unfunded` set without it, and
 ///   the post-timeout `unfunded` and `timed_out` pair is dropped over evidence that rules
@@ -369,34 +393,6 @@ fn same<T: PartialEq>(member: &'static str, stored: &T, mine: &T) -> Result<(), 
 ///
 /// [`SetOnceConflict`] naming the member.
 pub fn merge(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOnceConflict> {
-    merge_inner(stored, mine)
-}
-
-/// [`merge`] for a write built on the version `read` that met a newer `stored` one on
-/// `409 conflict`: a status `mine` carries over unchanged from `read` is no new status, so it
-/// can't replace one `stored` accepted at the same time.
-///
-/// # Errors
-///
-/// [`SetOnceConflict`] naming the member.
-pub fn merge_change(
-    read: &SwapRecord,
-    stored: &SwapRecord,
-    mine: &SwapRecord,
-) -> Result<SwapRecord, SetOnceConflict> {
-    let carried =
-        mine.state == read.state && mine.detail == read.detail && mine.state_at == read.state_at;
-    if !carried {
-        return merge_inner(stored, mine);
-    }
-    let mut change = mine.clone();
-    change.state = None;
-    change.detail = None;
-    change.state_at = None;
-    merge_inner(stored, &change)
-}
-
-fn merge_inner(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, SetOnceConflict> {
     same("v", &stored.v, &mine.v)?;
     same("provider", &stored.provider, &mine.provider)?;
     same("dir", &stored.dir, &mine.dir)?;
@@ -426,54 +422,37 @@ fn merge_inner(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, Set
     let contradicts_pair =
         stored.unfunded && stored.timed_out && (new_evidence(mine, stored) || doubts(mine, stored));
     // A compaction is written only on a final swap (Section 6). One onto a stored record
-    // that isn't final, that is final at another time, or that this merge's evidence makes
-    // not final, was prepared before the swap changed: before a late lockup, contract or
-    // refusal reached the stored record. It is dropped before its hashes are checked
-    // against messages it never saw, and the merge goes on with the stored messages.
-    // Dropping one that holds a contract the stored record lacks would lose that contract,
-    // so that one conflicts, stale or not.
+    // that isn't final, that is final at another time, that this merge's evidence makes not
+    // final, or that holds a refusal the compaction has none of, was prepared before the
+    // swap changed: before a late lockup, contract or refusal reached the stored record. It
+    // is dropped, and the merge goes on with the stored messages. Staleness explains a
+    // message the compaction never saw, never two different ones, so those conflict first.
+    // Dropping one that holds a contract the stored record lacks, or the only refusal of a
+    // swap with no contract, would lose it, so that one conflicts too.
     // Two times are the same `final_at` only when both read as the same instant.
     let time = |at: &Option<String>| at.as_deref().and_then(|s| parse_rfc3339(s).ok());
     let compacts = stored.compacted.is_none() && mine.compacted.is_some();
-    if compacts {
-        let new_contract = mine
-            .compacted
-            .as_ref()
-            .is_some_and(|c| c.contract.is_some());
-        if new_contract && stored.contract.is_none() {
+    if let Some(c) = mine.compacted.as_ref().filter(|_| compacts) {
+        full_side_matches(stored, c)?;
+        if c.contract.is_some() && stored.contract.is_none() {
             return Err(SetOnceConflict("compacted"));
         }
         let other_final = mine.final_at.is_some() && time(&mine.final_at) != time(&stored.final_at);
-        if time(&stored.final_at).is_none() || other_final || contradicts_pair {
+        let late_refusal = stored.refusal.is_some() && c.refusal.is_none();
+        if time(&stored.final_at).is_none() || other_final || contradicts_pair || late_refusal {
+            let only_refusal =
+                c.refusal.is_some() && stored.refusal.is_none() && stored.contract.is_none();
+            if only_refusal {
+                return Err(SetOnceConflict("compacted"));
+            }
             return merge(stored, &without_compaction(mine));
         }
     }
     let compacted = once("compacted", &stored.compacted, &mine.compacted)?;
     let (quote, commit, contract, refusal) = if let Some(c) = &compacted {
-        // A full side's messages must be the ones the compaction hashed: a different one is
-        // a change to a set-once member.
-        // A message whose bytes don't decode matches nothing.
-        let hashed = |h: Option<String>, want: Option<&String>| h.is_some() && h.as_ref() == want;
         for (losing, side) in [(false, stored), (stored.compacted.is_some(), mine)] {
-            if side
-                .quote
-                .as_deref()
-                .is_some_and(|q| !hashed(frame_hash(q), Some(&c.quote)))
-            {
-                return Err(SetOnceConflict("quote"));
-            }
-            if side
-                .commit
-                .as_ref()
-                .is_some_and(|k| !hashed(kept_hash(k), Some(&c.commit)))
-            {
-                return Err(SetOnceConflict("commit"));
-            }
-            if side
-                .contract
-                .as_ref()
-                .is_some_and(|k| !hashed(kept_hash(k), c.contract.as_ref()))
-            {
+            full_side_matches(side, c)?;
+            if side.contract.is_some() && c.contract.is_none() {
                 return Err(SetOnceConflict("contract"));
             }
             // The stored refusal must be the compaction's, contract or not, as a full merge
@@ -487,7 +466,7 @@ fn merge_inner(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, Set
                 let kept = if losing {
                     c.refusal.is_some()
                 } else {
-                    hashed(kept_hash(&r.message), c.refusal.as_ref())
+                    kept_hash(&r.message).is_some_and(|h| c.refusal.as_ref() == Some(&h))
                 };
                 if !kept {
                     return Err(SetOnceConflict("refusal"));
@@ -607,6 +586,29 @@ fn merge_inner(stored: &SwapRecord, mine: &SwapRecord) -> Result<SwapRecord, Set
             extra
         },
     })
+}
+
+/// [`merge`] for a write that met a newer `stored` record on `409 conflict`. Only the writer
+/// knows whether `mine` brings a new `swap.status` or carries over the one it read, since a
+/// new one can repeat the state, detail and time of the version read: `brings_status` says
+/// so. A status carried over can't replace one `stored` accepted at the same time.
+///
+/// # Errors
+///
+/// [`SetOnceConflict`] naming the member.
+pub fn merge_change(
+    stored: &SwapRecord,
+    mine: &SwapRecord,
+    brings_status: bool,
+) -> Result<SwapRecord, SetOnceConflict> {
+    if brings_status {
+        return merge(stored, mine);
+    }
+    let mut change = mine.clone();
+    change.state = None;
+    change.detail = None;
+    change.state_at = None;
+    merge(stored, &change)
 }
 
 #[cfg(test)]
@@ -1236,7 +1238,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn test_record_merge_refuses_a_compaction_dropping_a_stored_refusal() {
+    fn test_record_merge_drops_a_compaction_older_than_a_stored_refusal() {
         let mut stored = base();
         stored.contract = Some(kept("c"));
         stored.final_at = Some("2026-12-11T12:00:00.000Z".into());
@@ -1246,7 +1248,51 @@ pub(crate) mod tests {
         });
         let mut mine = base();
         mine.compacted = Some(compacted(Some(&kept("c"))));
-        assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("refusal")));
+        // Prepared before the refusal arrived: dropped, and the stored messages stay.
+        let merged = merge(&stored, &mine).expect("merges");
+        assert!(merged.compacted.is_none());
+        assert_eq!(merged.refusal, stored.refusal);
+        assert_eq!(merged.contract, stored.contract);
+        assert_eq!(merged.final_at, stored.final_at);
+    }
+
+    #[test]
+    fn test_record_merge_refuses_a_stale_compaction_of_other_messages() {
+        let mut stored = base();
+        stored.contract = Some(kept("c1"));
+        let mut mine = base();
+        mine.quote = None;
+        mine.commit = None;
+        mine.compacted = Some(compacted(Some(&kept("c2"))));
+        mine.final_at = Some("2026-12-11T12:00:00.000Z".into());
+        mine.observed.funding_txid = Some("tx".into());
+        // Not final, or final at another time: the contracts still differ.
+        assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("contract")));
+        stored.final_at = Some("2027-01-20T12:00:00.000Z".into());
+        assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("contract")));
+        stored.contract = Some(kept("c2"));
+        stored.commit = Some(kept("other"));
+        assert_eq!(merge(&stored, &mine), Err(SetOnceConflict("commit")));
+    }
+
+    #[test]
+    fn test_record_merge_refuses_a_stale_compaction_of_the_only_refusal() {
+        let mut mine = base();
+        mine.quote = None;
+        mine.commit = None;
+        let mut c = compacted(None);
+        c.refusal = kept_hash(&kept("r1"));
+        mine.compacted = Some(c);
+        assert_eq!(merge(&base(), &mine), Err(SetOnceConflict("compacted")));
+        // The stored record holds a refusal of its own: nothing is lost.
+        let mut stored = base();
+        stored.refusal = Some(KeptRefusal {
+            message: kept("r2"),
+            request: None,
+        });
+        let merged = merge(&stored, &mine).expect("merges");
+        assert_eq!(merged.refusal, stored.refusal);
+        assert!(merged.compacted.is_none());
     }
 
     #[test]
@@ -1334,14 +1380,17 @@ pub(crate) mod tests {
         // A funding write built on `read` carries its status over unchanged.
         let mut funding = read.clone();
         funding.observed.funding_txid = Some("ab".repeat(32));
-        let merged = merge_change(&read, &stored, &funding).unwrap();
+        let merged = merge_change(&stored, &funding, false).unwrap();
         assert_eq!(merged.state, Some(State::Delivered));
         assert!(merged.observed.funding_txid.is_some());
         // A write that brings a new status at the same time still wins.
         let mut status = read.clone();
         status.state = Some(State::Failed);
-        let merged = merge_change(&read, &stored, &status).unwrap();
+        let merged = merge_change(&stored, &status, true).unwrap();
         assert_eq!(merged.state, Some(State::Failed));
+        // Also one that repeats the state, detail and time of the version read.
+        let merged = merge_change(&stored, &read, true).unwrap();
+        assert_eq!(merged.state, Some(State::InTransit));
     }
 
     #[test]

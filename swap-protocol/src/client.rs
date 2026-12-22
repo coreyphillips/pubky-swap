@@ -28,19 +28,21 @@
 //! [`crate::record`].
 
 use pubky_dispatch_client::app::{
-    Collection, Effect, FeedPosition, LocalWrite, MissedEntries, Outcome, Protocol, ReceiveContext,
-    ReceivedMessage, RecordContent, RecordExpiry, RecordObservation, ResendNeeded, StoreFailure,
+    decode_local_state, Collection, Effect, FeedPosition, LocalWrite, MissedEntries, Outcome,
+    Protocol, ProtocolLayer, ReceiveContext, ReceivedMessage, RecordContent, RecordExpiry,
+    RecordObservation, ResendNeeded, RestoreContext, StoreFailure,
 };
 use pubky_dispatch_client::StoreError;
 use pubky_dispatch_core::enc::{b64, pubky_key, unb64};
 use pubky_dispatch_core::message::{Message, Sender};
 use pubky_dispatch_core::records::AppCert;
+use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::time::rfc3339;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::collection;
-use crate::kinds::{self, Chained, Commit, Contract, Dir, Kind, Status};
+use crate::kinds::{self, Chained, Commit, Contract, Dir, Kind, Refusal, Status};
 use crate::record::KeptMessage;
 use crate::scopes::{is_own_root, permissions_for, SwapScope, PROTOCOL};
 
@@ -58,6 +60,14 @@ pub const HELD_PREFIX: &[u8] = b"held/";
 /// The local key prefix of kept answers: `answer/<hash>/<role>`, `<hash>` naming what they
 /// answer as under [`HELD_PREFIX`], each holding a [`Received`], or nothing once [`take`]n.
 pub const ANSWER_PREFIX: &[u8] = b"answer/";
+
+/// The local key a restore writes, in the commit that installs the backup: while it is held,
+/// every queued `swap.commit` came from the backup, whether the restore held it or not, and is
+/// withdrawn before anything is sent (swap spec Section 9.3). A restore stopped before that
+/// leaves it, so the next load finishes the work. The app deletes it with [`end_restore`] once
+/// the withdrawals have committed. Reconcile mode doesn't say so much: a feed gap or a
+/// provider loss turns it on with no restore, and those keep their commits.
+pub const RESTORED_KEY: &[u8] = b"restored";
 
 /// What the owner holds: a commit or request whose answers it keeps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,7 +142,9 @@ pub enum Role {
     Status,
     /// A submarine commit's first `swap.status` carrying a preimage of its `payment_hash`.
     Preimage,
-    /// A commit's `swap.refusal`, the first one.
+    /// A commit's `swap.refusal`: the first one that shows the commit made no swap
+    /// ([`kinds::RefusalCode::made_no_swap`]), which stays for the record's `refusal`, and
+    /// until one comes, the latest other one.
     Refusal,
     /// A request's first answer, which closes it.
     Answer,
@@ -185,9 +197,9 @@ pub fn hold(hash: &[u8; 32], held: &Held) -> Result<LocalWrite, serde_json::Erro
 /// The write that empties the slot `role` of `hash`, once the owner has written its answer
 /// into the swap's record or no longer needs it. The slot keeps an empty value, so a slot
 /// filled once stays filled and a later answer for it still changes nothing until
-/// [`release`]. It is for those slots: a later status replaces the [`Role::Status`] slot in
-/// place, so taking it could drop a newer status than the one written; that slot is emptied
-/// by [`release`].
+/// [`release`]. It is for those slots: a later answer replaces the [`Role::Status`] and
+/// [`Role::Refusal`] slots in place, so taking one could drop a newer answer than the one
+/// written; those are emptied by [`release`].
 pub fn take(hash: &[u8; 32], role: Role) -> LocalWrite {
     LocalWrite::Put {
         key: answer_key(hash, role),
@@ -206,6 +218,25 @@ pub fn release(hash: &[u8; 32]) -> [LocalWrite; 2] {
             prefix: answer_prefix(hash),
         },
     ]
+}
+
+/// The write that ends a restore's work on the queued commits: it deletes [`RESTORED_KEY`].
+pub fn end_restore() -> LocalWrite {
+    LocalWrite::Delete {
+        key: RESTORED_KEY.to_vec(),
+    }
+}
+
+/// Whether `kept` is a refusal that shows its commit made no swap.
+fn made_no_swap(kept: &KeptMessage) -> bool {
+    #[derive(Deserialize)]
+    struct Body {
+        body: Refusal,
+    }
+    unb64(&kept.msg)
+        .ok()
+        .and_then(|json| serde_json::from_slice::<Body>(&json).ok())
+        .is_some_and(|message| message.body.code.made_no_swap())
 }
 
 fn position(received: &Received) -> FeedPosition {
@@ -335,18 +366,73 @@ pub fn check_certificate(cert: &AppCert) -> Result<(), String> {
     Ok(())
 }
 
+/// The permissions the scopes beside `swap` need, by the tables of the protocols that define
+/// them (Dispatch wire 3.1).
+pub type PermissionsBeside = fn(&[&str]) -> Vec<Permission>;
+
 /// The `swap` protocol as a Dispatch client runs it, to register in the app's protocol set.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SwapProtocol;
+pub struct SwapProtocol {
+    owner: Option<PermissionsBeside>,
+}
+
+impl SwapProtocol {
+    /// The protocol for an app of either scope. Beside another protocol's scope it checks only
+    /// that the certificate holds the permissions swap needs, since it can't tell what the
+    /// other one adds.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The protocol for a wallet, which owns swaps and never provides them: its own
+    /// certificate never holds `swap_provide`, and once it holds `swap`, it holds exactly the
+    /// permissions its scopes need, `beside` giving those of the scopes that aren't swap's.
+    /// The client checks it at a join, a load, a restore and a renewal, so a certificate with
+    /// a permission no scope needs is refused at each (Dispatch wire 3.1). One without `swap`
+    /// passes: an installed wallet registers the protocol before its signer grants the scope.
+    pub fn owner(beside: PermissionsBeside) -> Self {
+        Self {
+            owner: Some(beside),
+        }
+    }
+}
 
 impl Protocol for SwapProtocol {
     fn name(&self) -> String {
         PROTOCOL.to_owned()
     }
 
-    /// The app's own certificate passes the permission rule of swap spec Section 2.
+    /// The app's own certificate passes the permission rule of swap spec Section 2, and a
+    /// wallet's the stricter one of [`SwapProtocol::owner`].
     fn check_own_certificate(&self, cert: &AppCert) -> Result<(), String> {
-        check_certificate(cert)
+        check_certificate(cert)?;
+        let Some(beside) = self.owner else {
+            return Ok(());
+        };
+        if cert.holds_scope(SwapScope::SwapProvide.name()) {
+            return Err("swap spec Section 2: a wallet never provides swaps".into());
+        }
+        // An installed wallet registers the protocol first and renews into `swap` after:
+        // until then the certificate is the other protocols' to judge.
+        if !cert.holds_scope(SwapScope::Swap.name()) {
+            return Ok(());
+        }
+        let (own, others): (Vec<&str>, Vec<&str>) = cert
+            .scopes()
+            .iter()
+            .map(String::as_str)
+            .partition(|s| SwapScope::parse(s).is_some());
+        let (own, others) = (permissions_for(&own), beside(&others));
+        let needed: Vec<Permission> = Permission::ALL
+            .into_iter()
+            .filter(|p| own.contains(p) || others.contains(p))
+            .collect();
+        if cert.permissions() != needed.as_slice() {
+            return Err(
+                "Dispatch wire 3.1: the certificate's permissions are not its scopes' union".into(),
+            );
+        }
+        Ok(())
     }
 
     /// The protocol's member of the app record (swap spec Section 3) describes a provider's
@@ -391,7 +477,7 @@ impl Protocol for SwapProtocol {
             return Err("swap spec Section 4: a quote endpoint kind on the Dispatch".into());
         }
         check_certificate(sender)?;
-        check_certificate(own)?;
+        self.check_own_certificate(own)?;
         if !sender.holds_scope(kind.sender().name()) || !own.holds_scope(kind.recipient().name()) {
             return Err("swap spec Section 2: a kind these scopes don't send or receive".into());
         }
@@ -400,6 +486,8 @@ impl Protocol for SwapProtocol {
 
     /// The Dispatch kinds the certificate's scopes receive (swap spec Section 2).
     fn accepts(&self, cert: &AppCert) -> Vec<String> {
+        // Dispatch asks this of a counterparty's certificate too, when it looks for an app
+        // that takes a kind, so a wallet's rule for its own certificate has no place here.
         if check_certificate(cert).is_err() {
             return Vec::new();
         }
@@ -495,6 +583,29 @@ impl Protocol for SwapProtocol {
         Ok(Vec::new())
     }
 
+    /// The backup's local state, with [`RESTORED_KEY`] in the same commit.
+    fn restore_layer(
+        &self,
+        layer: Option<&ProtocolLayer>,
+        _restoring: &RestoreContext<'_>,
+    ) -> Result<Vec<LocalWrite>, String> {
+        let state = match layer {
+            Some(layer) => decode_local_state(&layer.data)
+                .ok_or_else(|| String::from("the layer doesn't read as local state"))?,
+            None => Vec::new(),
+        };
+        let restored = LocalWrite::Put {
+            key: RESTORED_KEY.to_vec(),
+            value: Vec::new(),
+        };
+        Ok(state
+            .into_iter()
+            .filter(|(key, _)| key != RESTORED_KEY)
+            .map(|(key, value)| LocalWrite::Put { key, value })
+            .chain([restored])
+            .collect())
+    }
+
     /// `swap.swaps` (swap spec Section 6).
     fn collections(&self) -> Vec<Collection> {
         vec![collection::collection()]
@@ -574,15 +685,25 @@ fn keep_answer(
         let key = answer_key(of, role);
         let replace = match cx.local_get(&key) {
             Ok(None) => true,
-            // A later status replaces the kept one, and on the same acceptance time one later
-            // in the feed; an earlier one changes nothing.
-            Ok(Some(kept)) if role == Role::Status => serde_json::from_slice::<Received>(&kept)
-                .map_or(true, |kept| {
+            // A later status or refusal replaces the kept one, and on the same acceptance
+            // time one later in the feed; an earlier one changes nothing. A refusal that
+            // shows the commit made no swap stays for the record, and replaces any other.
+            Ok(Some(kept)) if matches!(role, Role::Status | Role::Refusal) => {
+                serde_json::from_slice::<Received>(&kept).map_or(true, |kept| {
+                    if role == Role::Refusal {
+                        if made_no_swap(&kept.kept) {
+                            return false;
+                        }
+                        if made_no_swap(&received.kept) {
+                            return true;
+                        }
+                    }
                     kept.accepted_at_ms < received.accepted_at_ms
                         || (kept.accepted_at_ms == received.accepted_at_ms
                             && cx.received_order(position(&kept), position(received))
                                 == Some(std::cmp::Ordering::Less))
-                }),
+                })
+            }
             Ok(Some(_)) => false,
             Err(error) => return store_failed(error),
         };
@@ -698,7 +819,7 @@ mod tests {
 
     #[test]
     fn test_client_kinds_go_only_between_their_scopes() {
-        let protocol = SwapProtocol;
+        let protocol = SwapProtocol::new();
         for kind in Kind::ALL.into_iter().filter(|k| k.on_dispatch()) {
             let (sender, recipient) = (app(kind.sender().name()), app(kind.recipient().name()));
             assert_eq!(
@@ -731,7 +852,7 @@ mod tests {
         assert!(check_certificate(&partial).is_err());
         let full = cert("w", &["swap", "other"], &permissions_for(&["swap"]));
         assert_eq!(check_certificate(&full), Ok(()));
-        let protocol = SwapProtocol;
+        let protocol = SwapProtocol::new();
         let commit = message(Kind::Commit);
         let desk = app("swap_provide");
         assert_eq!(protocol.check_scopes(&commit, &full, &desk), Ok(()));
@@ -742,12 +863,57 @@ mod tests {
     }
 
     #[test]
+    fn test_client_owner_takes_only_the_exact_permissions_of_its_scopes() {
+        // The other protocol's table: `notes` needs `lists.read`.
+        fn beside(scopes: &[&str]) -> Vec<Permission> {
+            if scopes.contains(&"notes") {
+                vec![Permission::ListsRead]
+            } else {
+                Vec::new()
+            }
+        }
+        let wallet = SwapProtocol::owner(beside);
+        let mut exact = permissions_for(&["swap"]);
+        exact.push(Permission::ListsRead);
+        let exact: Vec<Permission> = Permission::ALL
+            .into_iter()
+            .filter(|p| exact.contains(p))
+            .collect();
+        let good = cert("w", &["notes", "swap"], &exact);
+        assert_eq!(wallet.check_own_certificate(&good), Ok(()));
+        assert!(!wallet.accepts(&good).is_empty());
+        // A permission neither scope needs passes the open protocol only.
+        let surplus = cert("w", &["notes", "swap"], &Permission::ALL);
+        assert_eq!(SwapProtocol::new().check_own_certificate(&surplus), Ok(()));
+        assert!(wallet.check_own_certificate(&surplus).is_err());
+        // One the other scope needs is missing.
+        let short = cert("w", &["notes", "swap"], &permissions_for(&["swap"]));
+        assert!(wallet.check_own_certificate(&short).is_err());
+        // An installed wallet registers the protocol before it is granted `swap`.
+        let before = cert("w", &["notes"], &[Permission::ListsRead]);
+        assert_eq!(wallet.check_own_certificate(&before), Ok(()));
+        assert!(wallet.accepts(&before).is_empty());
+        // A provider's certificate takes the kinds a wallet sends, seen from the wallet.
+        let provider = app("swap_provide");
+        assert_eq!(
+            wallet.accepts(&provider),
+            SwapProtocol::new().accepts(&provider)
+        );
+        assert!(wallet.accepts(&provider).contains(&"swap.commit".into()));
+        // A wallet never provides.
+        assert_eq!(wallet.check_own_certificate(&app("swap")), Ok(()));
+        assert!(wallet.check_own_certificate(&app("swap_provide")).is_err());
+        let both = cert("w", &["swap", "swap_provide"], &Permission::ALL);
+        assert!(wallet.check_own_certificate(&both).is_err());
+    }
+
+    #[test]
     fn test_client_member_for_needs_swap_provide() {
         let member = Map::from_iter([("endpoint".to_owned(), Value::from("https://desk"))]);
         let ask = RecordExpiry::Never;
-        let (kept, _) = SwapProtocol.member_for(Some(&member), ask, &app("swap_provide"));
+        let (kept, _) = SwapProtocol::new().member_for(Some(&member), ask, &app("swap_provide"));
         assert_eq!(kept, Some(member.clone()));
-        let (dropped, _) = SwapProtocol.member_for(Some(&member), ask, &app("swap"));
+        let (dropped, _) = SwapProtocol::new().member_for(Some(&member), ask, &app("swap"));
         assert_eq!(dropped, None);
     }
 }
