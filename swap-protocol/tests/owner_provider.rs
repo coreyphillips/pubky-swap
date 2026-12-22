@@ -98,7 +98,13 @@ impl World {
             cursor_defer_ms: MAX_CURSOR_DEFER_MS,
             ..AppConfig::default()
         };
-        App::join(env, Arc::new(SwapProtocol::new()), config, request)
+        // The wallet runs the owner's protocol, as a real one does, against a provider's.
+        let protocol = if scope == "swap" {
+            SwapProtocol::owner(|_| Vec::new())
+        } else {
+            SwapProtocol::new()
+        };
+        App::join(env, Arc::new(protocol), config, request)
             .await
             .map_err(|e| e.to_string())
     }
@@ -907,7 +913,7 @@ async fn test_flow_restore_marks_its_commits_until_they_are_withdrawn() {
         let transport = Arc::clone(&w.router) as Arc<dyn Transport>;
         w.owner.env_with(Arc::clone(&store), transport)
     };
-    let swap = || Arc::new(SwapProtocol::new());
+    let swap = || Arc::new(SwapProtocol::owner(|_| Vec::new()));
     let restored = App::restore(env(), swap(), AppConfig::default(), &backup)
         .await
         .unwrap();

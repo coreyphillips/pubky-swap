@@ -385,10 +385,11 @@ impl SwapProtocol {
     }
 
     /// The protocol for a wallet, which owns swaps and never provides them: its own
-    /// certificate holds `swap`, not `swap_provide`, and exactly the permissions its scopes
-    /// need, `beside` giving those of the scopes that aren't swap's. The client checks it at
-    /// a join, a load, a restore and a renewal, so a certificate with a permission no scope
-    /// needs is refused at each (Dispatch wire 3.1).
+    /// certificate never holds `swap_provide`, and once it holds `swap`, it holds exactly the
+    /// permissions its scopes need, `beside` giving those of the scopes that aren't swap's.
+    /// The client checks it at a join, a load, a restore and a renewal, so a certificate with
+    /// a permission no scope needs is refused at each (Dispatch wire 3.1). One without `swap`
+    /// passes: an installed wallet registers the protocol before its signer grants the scope.
     pub fn owner(beside: PermissionsBeside) -> Self {
         Self {
             owner: Some(beside),
@@ -408,10 +409,13 @@ impl Protocol for SwapProtocol {
         let Some(beside) = self.owner else {
             return Ok(());
         };
-        if !cert.holds_scope(SwapScope::Swap.name())
-            || cert.holds_scope(SwapScope::SwapProvide.name())
-        {
-            return Err("swap spec Section 2: a wallet holds `swap` and never provides".into());
+        if cert.holds_scope(SwapScope::SwapProvide.name()) {
+            return Err("swap spec Section 2: a wallet never provides swaps".into());
+        }
+        // An installed wallet registers the protocol first and renews into `swap` after:
+        // until then the certificate is the other protocols' to judge.
+        if !cert.holds_scope(SwapScope::Swap.name()) {
+            return Ok(());
         }
         let (own, others): (Vec<&str>, Vec<&str>) = cert
             .scopes()
@@ -482,7 +486,9 @@ impl Protocol for SwapProtocol {
 
     /// The Dispatch kinds the certificate's scopes receive (swap spec Section 2).
     fn accepts(&self, cert: &AppCert) -> Vec<String> {
-        if self.check_own_certificate(cert).is_err() {
+        // Dispatch asks this of a counterparty's certificate too, when it looks for an app
+        // that takes a kind, so a wallet's rule for its own certificate has no place here.
+        if check_certificate(cert).is_err() {
             return Vec::new();
         }
         Kind::ALL
@@ -880,11 +886,21 @@ mod tests {
         let surplus = cert("w", &["notes", "swap"], &Permission::ALL);
         assert_eq!(SwapProtocol::new().check_own_certificate(&surplus), Ok(()));
         assert!(wallet.check_own_certificate(&surplus).is_err());
-        assert!(wallet.accepts(&surplus).is_empty());
         // One the other scope needs is missing.
         let short = cert("w", &["notes", "swap"], &permissions_for(&["swap"]));
         assert!(wallet.check_own_certificate(&short).is_err());
-        // A wallet never provides, and runs this protocol only with `swap`.
+        // An installed wallet registers the protocol before it is granted `swap`.
+        let before = cert("w", &["notes"], &[Permission::ListsRead]);
+        assert_eq!(wallet.check_own_certificate(&before), Ok(()));
+        assert!(wallet.accepts(&before).is_empty());
+        // A provider's certificate takes the kinds a wallet sends, seen from the wallet.
+        let provider = app("swap_provide");
+        assert_eq!(
+            wallet.accepts(&provider),
+            SwapProtocol::new().accepts(&provider)
+        );
+        assert!(wallet.accepts(&provider).contains(&"swap.commit".into()));
+        // A wallet never provides.
         assert_eq!(wallet.check_own_certificate(&app("swap")), Ok(()));
         assert!(wallet.check_own_certificate(&app("swap_provide")).is_err());
         let both = cert("w", &["swap", "swap_provide"], &Permission::ALL);
