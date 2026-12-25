@@ -9,7 +9,6 @@ use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::sig::{self, SignedDoc};
 use serde::{Deserialize, Serialize};
 
-use crate::client::check_certificate;
 use crate::kinds::{self, Kind};
 
 /// The signature label of a frame (swap spec Section 4.1).
@@ -97,7 +96,7 @@ pub enum RefusedStep {
     /// Step 6: the certificate's standing, including a Dispatch copy the reader couldn't
     /// read, which a provider answers `identity_unconfirmed`.
     Standing,
-    /// Step 7: the sending scope or the certificate's permissions.
+    /// Step 7: the sending scope.
     Scope,
     /// Step 8: the body.
     Body,
@@ -302,9 +301,6 @@ impl AuthenticatedFrame {
         let checked = &self.0;
         if !checked.cert.holds_scope(checked.kind.sender().name()) {
             let rule = "swap spec Section 4.2: the certificate lacks the sending scope".into();
-            return refuse(self, RefusedStep::Scope, rule);
-        }
-        if let Err(rule) = check_certificate(&checked.cert) {
             return refuse(self, RefusedStep::Scope, rule);
         }
         if let Err(e) = kinds::check_body(
