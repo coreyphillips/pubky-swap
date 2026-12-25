@@ -333,9 +333,10 @@ pub struct Received {
     pub accepted_at_ms: u64,
 }
 
-/// Check a certificate's permissions against its swap scopes (swap spec Section 2): it holds
-/// at least what each swap scope it carries needs, and, when every scope it carries is a
-/// swap scope, exactly their union.
+/// Check the permissions of a certificate that is issued or taken as the app's own against its
+/// swap scopes (swap spec Section 2): it holds at least what each swap scope it carries needs,
+/// and, when every scope it carries is a swap scope, exactly their union. Another app's
+/// certificate is never checked with this: a reader asks only for the scope its use names.
 ///
 /// # Errors
 ///
@@ -462,8 +463,9 @@ impl Protocol for SwapProtocol {
     }
 
     /// Check 8 (Dispatch wire 5.1): a kind that travels on the Dispatch, sent under the scope
-    /// that sends it and received under the one that receives it, with both certificates
-    /// holding the permissions their swap scopes need (swap spec Section 2, 5).
+    /// that sends it and received under the one that receives it (swap spec Section 2, 5).
+    /// Nothing else the sender's certificate lists or lacks counts, so one a later version
+    /// issues still sends.
     fn check_scopes(
         &self,
         message: &Message,
@@ -476,7 +478,6 @@ impl Protocol for SwapProtocol {
         if !kind.on_dispatch() {
             return Err("swap spec Section 4: a quote endpoint kind on the Dispatch".into());
         }
-        check_certificate(sender)?;
         self.check_own_certificate(own)?;
         if !sender.holds_scope(kind.sender().name()) || !own.holds_scope(kind.recipient().name()) {
             return Err("swap spec Section 2: a kind these scopes don't send or receive".into());
@@ -856,9 +857,29 @@ mod tests {
         let commit = message(Kind::Commit);
         let desk = app("swap_provide");
         assert_eq!(protocol.check_scopes(&commit, &full, &desk), Ok(()));
-        assert!(protocol.check_scopes(&commit, &partial, &desk).is_err());
         assert!(protocol
             .check_scopes(&message(Kind::Contract), &desk, &partial)
+            .is_err());
+    }
+
+    #[test]
+    fn test_client_sender_needs_only_the_scope_its_kind_names() {
+        let protocol = SwapProtocol::new();
+        let desk = app("swap_provide");
+        let needed = permissions_for(&["swap"]);
+        let senders = [
+            cert("w", &["swap"], &Permission::ALL),
+            cert("w", &["swap", "swap_later"], &needed),
+            cert("w", &["swap"], &[Permission::ReplyAdd]),
+        ];
+        for sender in senders {
+            assert!(check_certificate(&sender).is_err());
+            let commit = protocol.check_scopes(&message(Kind::Commit), &sender, &desk);
+            assert_eq!(commit, Ok(()));
+        }
+        let other = cert("w", &["swap_later"], &Permission::ALL);
+        assert!(protocol
+            .check_scopes(&message(Kind::Commit), &other, &desk)
             .is_err());
     }
 

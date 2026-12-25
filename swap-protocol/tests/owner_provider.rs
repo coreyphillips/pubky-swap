@@ -235,7 +235,7 @@ async fn test_flow_first_contact_commit_and_contract() {
     );
 
     // The provider's receive step keeps it, with what it needs to verify it later.
-    desk.receive(None).await.unwrap();
+    desk.receive_and_look_up(None).await.unwrap();
     let got = inbox(&desk).await;
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].kind, "swap.commit");
@@ -256,7 +256,7 @@ async fn test_flow_first_contact_commit_and_contract() {
         matches!(delivery, Delivery::Accepted { .. }),
         "{delivery:?}"
     );
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     // The owner keeps it in the commit's contract slot, not in the inbox.
     assert!(inbox(&wallet).await.is_empty());
     let got = [slot(&wallet, &commit_hash, Role::Contract).await.unwrap()];
@@ -281,7 +281,7 @@ async fn test_flow_first_contact_commit_and_contract() {
     message.refs = vec![[9; 32]];
     send(&mut desk, message).await;
     let before = wallet.cursor();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert!(wallet.cursor() > before);
     assert_eq!(answers(&wallet).await, 1);
     assert!(inbox(&wallet).await.is_empty());
@@ -292,7 +292,7 @@ async fn test_flow_first_contact_commit_and_contract() {
     let mut message = OutgoingMessage::new(owner, Kind::Contract.as_str(), body(second));
     message.refs = vec![commit_hash];
     send(&mut desk, message).await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     let kept = slot(&wallet, &commit_hash, Role::Contract).await.unwrap();
     assert_eq!(kept.kept.msg, got[0].kept.msg);
     assert_eq!(answers(&wallet).await, 1);
@@ -316,7 +316,7 @@ async fn test_flow_malformed_commit_is_dropped() {
         "{delivery:?}"
     );
     let before = desk.cursor();
-    desk.receive(None).await.unwrap();
+    desk.receive_and_look_up(None).await.unwrap();
     assert!(inbox(&desk).await.is_empty());
     // Dropped, not held for a retry: the cursor moved past it.
     assert!(desk.cursor() > before);
@@ -340,7 +340,7 @@ async fn test_flow_answer_without_refs_is_dropped() {
         "{delivery:?}"
     );
     let before = desk.cursor();
-    desk.receive(None).await.unwrap();
+    desk.receive_and_look_up(None).await.unwrap();
     assert!(inbox(&desk).await.is_empty());
     // Dropped, not held for a retry: the cursor moved past it.
     assert!(desk.cursor() > before);
@@ -483,7 +483,7 @@ async fn test_flow_owner_keeps_the_latest_status_and_a_matching_preimage() {
         status("delivered", "invoice_paid"),
     )
     .await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
 
     // The latest status is kept, and the status that carried the matching preimage beside it.
     let latest = slot(&wallet, &of, Role::Status).await.unwrap();
@@ -503,7 +503,7 @@ async fn test_flow_owner_keeps_the_latest_status_and_a_matching_preimage() {
     let mut again = status("delivered", "invoice_paid");
     again["preimage"] = json!(preimage);
     answer(&w, &mut desk, 1_000, Kind::Status, of, again).await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert!(slot(&wallet, &of, Role::Preimage).await.is_none());
     wallet.protocol_commit("swap", &release(&of)).await.unwrap();
     assert!(wallet
@@ -520,7 +520,7 @@ async fn test_flow_owner_keeps_the_latest_status_and_a_matching_preimage() {
         status("delivered", "invoice_paid"),
     )
     .await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(answers(&wallet).await, 0);
     assert!(!pair_kept(&w, &mut wallet, &after).await);
 }
@@ -539,7 +539,7 @@ async fn test_flow_owner_keeps_no_preimage_for_a_reverse_commit() {
     let mut with = status("delivered", "invoice_paid");
     with["preimage"] = json!("11".repeat(32));
     answer(&w, &mut desk, 1_000, Kind::Status, of, with).await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert!(slot(&wallet, &of, Role::Status).await.is_some());
     assert!(slot(&wallet, &of, Role::Preimage).await.is_none());
 }
@@ -573,7 +573,7 @@ async fn test_flow_owner_keeps_the_latest_status_by_time_then_feed_order() {
         status("in_transit", "lockup_pending"),
     )
     .await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     let kept = slot(&wallet, &of, Role::Status).await.unwrap();
     assert_eq!(carried(&kept)["body"]["state"], json!("in_transit"));
     assert_eq!(answers(&wallet).await, 1);
@@ -614,7 +614,7 @@ async fn test_flow_owner_keeps_a_newer_status_over_an_older_one_tried_again() {
         status("pending", "created"),
     )
     .await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     wallet
         .protocol_commit("swap", &[hold(&of, &held).unwrap()])
         .await
@@ -628,8 +628,8 @@ async fn test_flow_owner_keeps_a_newer_status_over_an_older_one_tried_again() {
         status("in_transit", "lockup_pending"),
     )
     .await;
-    wallet.receive(None).await.unwrap();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     // Whichever is tried first, the newer status is the one kept.
     let kept = slot(&wallet, &of, Role::Status).await.unwrap();
     assert_eq!(carried(&kept)["body"]["state"], json!("in_transit"));
@@ -693,7 +693,7 @@ async fn test_flow_owner_keeps_a_contract_carried_in_a_status() {
         status("in_transit", "lockup_confirmed"),
     )
     .await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     // The later status replaced the first in the status slot; the contract stays.
     let latest = slot(&wallet, &of, Role::Status).await.unwrap();
     assert_eq!(
@@ -742,7 +742,7 @@ async fn test_flow_owner_retries_an_answer_while_its_held_entry_is_corrupt() {
         status("pending", "created"),
     )
     .await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(answers(&wallet).await, 0);
     // Once the entry reads again, the kept answer is tried again and taken.
     wallet
@@ -752,7 +752,7 @@ async fn test_flow_owner_retries_an_answer_while_its_held_entry_is_corrupt() {
         )
         .await
         .unwrap();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(
         slot(&wallet, &of, Role::Answer).await.unwrap().kind,
         "swap.status"
@@ -806,7 +806,7 @@ async fn test_flow_second_device_holds_a_commit_from_the_swap_record() {
     let mut delivered = status("delivered", "invoice_paid");
     delivered["preimage"] = json!(preimage);
     answer(&w, &mut desk, 1_000, Kind::Status, commit_hash, delivered).await;
-    phone.receive(None).await.unwrap();
+    phone.receive_and_look_up(None).await.unwrap();
     assert!(slot(&phone, &commit_hash, Role::Status).await.is_some());
     assert!(slot(&phone, &commit_hash, Role::Preimage).await.is_some());
     // The contract is the wallet's to record: the phone keeps none.
@@ -831,7 +831,7 @@ async fn test_flow_second_device_holds_a_commit_from_the_swap_record() {
     let mut carrying = status("in_transit", "lockup_pending");
     carrying["contract"] = kept_message(&w, Kind::Contract, vec![commit_hash], contract());
     answer(&w, &mut desk, 1_000, Kind::Status, commit_hash, carrying).await;
-    phone.receive(None).await.unwrap();
+    phone.receive_and_look_up(None).await.unwrap();
     assert!(slot(&phone, &commit_hash, Role::Contract).await.is_none());
 
     // Once the record is final, a device that hasn't held the commit holds nothing for it.
@@ -854,7 +854,7 @@ async fn test_flow_second_device_holds_a_commit_from_the_swap_record() {
         status("delivered", "invoice_paid"),
     )
     .await;
-    tablet.receive(None).await.unwrap();
+    tablet.receive_and_look_up(None).await.unwrap();
     assert!(tablet
         .protocol_get("swap", &held_key(&commit_hash))
         .await
@@ -883,7 +883,7 @@ async fn test_flow_owner_keeps_the_latest_refusal_until_one_shows_no_swap() {
     ] {
         let body = json!({"code": code, "reason": reason});
         answer(&w, &mut desk, 1_000, Kind::Refusal, of, body).await;
-        wallet.receive(None).await.unwrap();
+        wallet.receive_and_look_up(None).await.unwrap();
         let slot = slot(&wallet, &of, Role::Refusal).await.unwrap();
         assert_eq!(carried(&slot)["body"]["reason"], json!(kept));
         assert_eq!(answers(&wallet).await, 1);
@@ -955,7 +955,7 @@ async fn test_flow_owner_consumes_an_answer_from_another_provider() {
         status("pending", "created"),
     )
     .await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(answers(&wallet).await, 0);
     assert!(!pair_kept(&w, &mut wallet, &msg_id).await);
 }
@@ -987,7 +987,7 @@ async fn test_flow_owner_keeps_a_status_request_first_answer() {
     .await;
     // A list answers no status request: it is consumed, with no pair.
     let list = answer(&w, &mut desk, 1_000, Kind::List, of, json!({"swaps": []})).await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     let first = slot(&wallet, &of, Role::Answer).await.unwrap();
     assert_eq!(first.kind, "swap.refusal");
     assert_eq!(answers(&wallet).await, 1);
@@ -1004,7 +1004,7 @@ async fn test_flow_owner_keeps_a_list_page_for_its_list_request() {
     answer(&w, &mut desk, 1_000, Kind::List, of, json!({"swaps": []})).await;
     // A contract answers no list request: it is consumed.
     answer(&w, &mut desk, 1_000, Kind::Contract, of, contract()).await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(
         slot(&wallet, &of, Role::Answer).await.unwrap().kind,
         "swap.list"
@@ -1251,13 +1251,13 @@ mod frames {
     }
 
     #[tokio::test]
-    async fn test_frame_from_a_certificate_lacking_a_permission_is_refused_its_scope() {
-        // `swap` beside another protocol's scope, without `reply.add`: the frame
-        // authenticates, and step 7 refuses it for the certificate's permissions.
+    async fn test_frame_needs_only_the_sending_scope_of_its_certificate() {
+        // A scope under swap's root this version doesn't know, and no `reply.add`: step 7 asks
+        // only for `swap`.
         let w = World::new();
         let (owner, provider) = (w.owner.identity().public(), w.provider.identity().public());
         let keys = w.owner.identity().app_keys("partial");
-        let spec = AppSpec::new(&["swap", "other"])
+        let spec = AppSpec::new(&["swap", "swap_later"])
             .with_permissions(&[Permission::ClaimsRead, Permission::ClaimsWrite]);
         let cert = pubky_dispatch_client::testing::issue_cert(
             w.owner.identity().key(),
@@ -1278,10 +1278,8 @@ mod frames {
         .to_json()
         .unwrap();
         let bytes = sign_frame(&keys, &cert, &provider, &json, None).unwrap();
-        assert!(matches!(
-            check_frame(&bytes, &provider, Reader::Provider, START_MS, listed),
-            Err(FrameError::Refused(r)) if r.step == RefusedStep::Scope
-        ));
+        let checked = check_frame(&bytes, &provider, Reader::Provider, START_MS, listed);
+        assert!(checked.is_ok());
     }
 
     #[tokio::test]

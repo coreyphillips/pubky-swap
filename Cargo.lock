@@ -3881,11 +3881,12 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=b1d14c5bc62c066ba5224987d02a530a1da4eac8#b1d14c5bc62c066ba5224987d02a530a1da4eac8"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "blake3",
  "bytes",
  "ed25519-dalek 3.0.0",
+ "futures-util",
  "getrandom 0.3.4",
  "http-body-util",
  "hyper",
@@ -3904,7 +3905,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=b1d14c5bc62c066ba5224987d02a530a1da4eac8#b1d14c5bc62c066ba5224987d02a530a1da4eac8"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3923,7 +3924,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=b1d14c5bc62c066ba5224987d02a530a1da4eac8#b1d14c5bc62c066ba5224987d02a530a1da4eac8"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -4660,9 +4661,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
