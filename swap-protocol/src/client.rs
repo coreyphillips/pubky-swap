@@ -485,10 +485,9 @@ impl Protocol for SwapProtocol {
         Ok(())
     }
 
-    /// The Dispatch kinds the certificate's scopes receive (swap spec Section 2).
+    /// The Dispatch kinds the certificate's scopes receive (swap spec Section 2), for the app's
+    /// own record. Another app's certificate is asked with [`Protocol::receives`].
     fn accepts(&self, cert: &AppCert) -> Vec<String> {
-        // Dispatch asks this of a counterparty's certificate too, when it looks for an app
-        // that takes a kind, so a wallet's rule for its own certificate has no place here.
         if check_certificate(cert).is_err() {
             return Vec::new();
         }
@@ -497,6 +496,13 @@ impl Protocol for SwapProtocol {
             .filter(|k| k.on_dispatch() && cert.holds_scope(k.recipient().name()))
             .map(|k| k.as_str().to_owned())
             .collect()
+    }
+
+    /// Another app's certificate takes a kind by the scope that receives it alone (swap spec
+    /// Section 2), so a message still goes to one a later version issued.
+    fn receives(&self, kind: &str, cert: &AppCert) -> bool {
+        Kind::parse(kind)
+            .is_some_and(|kind| kind.on_dispatch() && cert.holds_scope(kind.recipient().name()))
     }
 
     /// Check 10 (Dispatch wire 5.1): the body's rules and size for its kind (swap spec
@@ -863,7 +869,7 @@ mod tests {
     }
 
     #[test]
-    fn test_client_sender_needs_only_the_scope_its_kind_names() {
+    fn test_client_other_app_needs_only_the_scope_the_kind_names() {
         let protocol = SwapProtocol::new();
         let desk = app("swap_provide");
         let needed = permissions_for(&["swap"]);
@@ -876,6 +882,9 @@ mod tests {
             assert!(check_certificate(&sender).is_err());
             let commit = protocol.check_scopes(&message(Kind::Commit), &sender, &desk);
             assert_eq!(commit, Ok(()));
+            assert!(protocol.receives("swap.contract", &sender));
+            assert!(!protocol.receives("swap.commit", &sender));
+            assert!(!protocol.receives("swap.quote", &sender));
         }
         let other = cert("w", &["swap_later"], &Permission::ALL);
         assert!(protocol
