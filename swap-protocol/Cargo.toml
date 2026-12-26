@@ -12,9 +12,9 @@ rust-version = "1.91.1"
 # The Pubky Dispatch revision paykit-rs pins, exactly: paykit-ffi registers this protocol next
 # to Paykit, and a different revision would give it a second, incompatible copy of the
 # `Protocol` traits. Bump it whenever paykit-rs bumps its Dispatch pin.
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "4ff5bae82e63191e6b926e127fee4a321d9c086c" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "4ff5bae82e63191e6b926e127fee4a321d9c086c", default-features = false }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "4ff5bae82e63191e6b926e127fee4a321d9c086c" }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "f637bbf0f25de2ae6625fbec825ba80de2826325" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "f637bbf0f25de2ae6625fbec825ba80de2826325", default-features = false }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "f637bbf0f25de2ae6625fbec825ba80de2826325" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # Already in the graph through pubky-dispatch-core: checks a status preimage against the
@@ -24,6 +24,6 @@ sha2 = "0.11"
 [dev-dependencies]
 # End-to-end tests run on the client's in-process Dispatch (`testing`), as paykit-sdk's do: the
 # harness's service backend links SQLite through sqlx, which clashes with swap-common's own.
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "4ff5bae82e63191e6b926e127fee4a321d9c086c", default-features = false, features = ["test-support"] }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "f637bbf0f25de2ae6625fbec825ba80de2826325", default-features = false, features = ["test-support"] }
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 base64 = "0.22"
