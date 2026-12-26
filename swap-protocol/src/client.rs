@@ -952,6 +952,9 @@ mod tests {
         let before = cert("w", &["notes"], &[Permission::ListsRead]);
         assert_eq!(wallet.check_own_certificate(&before), Ok(()));
         assert_eq!(wallet.check_approval(&before), Ok(()));
+        // Until then, what it holds beyond its scopes is the other protocols' to judge.
+        let others = cert("w", &["notes"], &Permission::ALL);
+        assert_eq!(wallet.check_approval(&others), Ok(()));
         assert!(wallet.accepts(&before).is_empty());
         // A provider's certificate receives the kinds a wallet sends, whatever else it holds.
         let needed = permissions_for(&["swap_provide"]);
