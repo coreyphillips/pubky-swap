@@ -3881,7 +3881,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=f637bbf0f25de2ae6625fbec825ba80de2826325#f637bbf0f25de2ae6625fbec825ba80de2826325"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=2a1c19f0fdbbab0b9c9ab77855977cc56ff75d7c#2a1c19f0fdbbab0b9c9ab77855977cc56ff75d7c"
 dependencies = [
  "blake3",
  "bytes",
@@ -3905,7 +3905,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=f637bbf0f25de2ae6625fbec825ba80de2826325#f637bbf0f25de2ae6625fbec825ba80de2826325"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=2a1c19f0fdbbab0b9c9ab77855977cc56ff75d7c#2a1c19f0fdbbab0b9c9ab77855977cc56ff75d7c"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3924,7 +3924,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=f637bbf0f25de2ae6625fbec825ba80de2826325#f637bbf0f25de2ae6625fbec825ba80de2826325"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=2a1c19f0fdbbab0b9c9ab77855977cc56ff75d7c#2a1c19f0fdbbab0b9c9ab77855977cc56ff75d7c"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
