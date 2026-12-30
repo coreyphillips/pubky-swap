@@ -8,16 +8,20 @@
 use std::sync::Arc;
 
 use pubky_dispatch_client::app::{
-    App, AppConfig, Delivery, LocalWrite, OutgoingMessage, RecordTarget, MAX_CURSOR_DEFER_MS,
+    App, AppConfig, AppEvent, Delivery, LocalWrite, OutgoingMessage, RecordTarget,
+    MAX_CURSOR_DEFER_MS,
 };
-use pubky_dispatch_client::clock::TestClock;
+use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{
-    AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner, START_MS,
+    issue_cert, AppSpec, ProtocolSpec, Router, Seeds, TestHomeserver, TestIdentity, TestSigner,
+    START_MS,
 };
 use pubky_dispatch_client::transport::Transport;
 use pubky_dispatch_core::enc::{b64, hash, pubky_id};
 use pubky_dispatch_core::message::{Message, Sender};
+use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::records::{ListedApp, RenewedCert};
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{json, Map, Value};
 use swap_protocol::client::{
@@ -359,6 +363,66 @@ async fn test_flow_app_runs_with_more_permissions_but_not_with_fewer() {
     let joined = w.join(&w.owner, "other", "swap", &fewer).await;
     let error = joined.err().unwrap_or_default();
     assert!(error.contains("swap spec Section 2"), "{error}");
+}
+
+/// A renewal is taken when it holds more than the app's scopes need, and the app loads with it.
+/// One that lacks a permission they need is not taken.
+#[tokio::test]
+async fn test_flow_owner_renews_into_more_permissions_but_not_into_fewer() {
+    let fewer = [Permission::ClaimsRead, Permission::ClaimsWrite];
+    for (permissions, taken) in [(&Permission::ALL[..], true), (&fewer[..], false)] {
+        let w = World::new();
+        let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+        let env = || {
+            let transport = Arc::clone(&w.router) as Arc<dyn Transport>;
+            w.owner.env_with(Arc::clone(&store), transport)
+        };
+        let protocol = || Arc::new(SwapProtocol::owner(|_| Vec::new()));
+        let keys = w.owner.identity().app_keys("wallet");
+        let exact = AppSpec::new(&["swap"]).with_permissions(&permissions_for(&["swap"]));
+        let request = w.owner.approve(&keys, &exact).unwrap();
+        let mut wallet = App::join(env(), protocol(), AppConfig::default(), request)
+            .await
+            .unwrap();
+        let me = wallet.app_id();
+        let old = wallet.cert().hash();
+
+        let spec = AppSpec::new(&["swap"]).with_permissions(permissions);
+        let issued_at = w.clock.now_ms() + 1;
+        let renewed = issue_cert(w.owner.identity().key(), &keys, &spec, issued_at).unwrap();
+        let cert = renewed.signed().clone();
+        let put = OpKind::CertPut {
+            target_app_id: me,
+            cert,
+        };
+        w.owner.dispatch().signer_op(put).unwrap();
+        w.clock.advance_ms(1);
+        w.owner
+            .next_doc(|body| {
+                body.apps.retain(|a| a.app_id != me);
+                body.apps.push(ListedApp {
+                    app_id: me,
+                    cert: renewed.hash(),
+                });
+                body.renewed.push(RenewedCert {
+                    app_id: me,
+                    cert: old,
+                    until: None,
+                });
+            })
+            .unwrap();
+        let events = wallet.receive_and_look_up(None).await.unwrap().events;
+        let refused = events.iter().any(
+            |e| matches!(e, AppEvent::CertificateRefused { issued_at: at, .. } if *at == issued_at),
+        );
+        assert_eq!(refused, !taken, "{events:?}");
+        let holds = if taken { renewed.hash() } else { old };
+        assert_eq!(wallet.cert().hash(), holds);
+
+        drop(wallet);
+        let loaded = App::load(env(), protocol(), AppConfig::default(), me).await;
+        assert_eq!(loaded.unwrap().cert().hash(), holds);
+    }
 }
 
 /// An owner and a provider, the owner holding `of` as `held`, the provider admitted to its
