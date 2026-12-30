@@ -3881,13 +3881,14 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=94dbb698b533f19361ba771d9d11f34f6df4b794#94dbb698b533f19361ba771d9d11f34f6df4b794"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=a491c3a5be3f1c698862635a26d457e824720eb5#a491c3a5be3f1c698862635a26d457e824720eb5"
 dependencies = [
  "blake3",
  "bytes",
  "ed25519-dalek 3.0.0",
  "futures-util",
  "getrandom 0.3.4",
+ "h2",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -3905,7 +3906,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=94dbb698b533f19361ba771d9d11f34f6df4b794#94dbb698b533f19361ba771d9d11f34f6df4b794"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=a491c3a5be3f1c698862635a26d457e824720eb5#a491c3a5be3f1c698862635a26d457e824720eb5"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3924,7 +3925,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=94dbb698b533f19361ba771d9d11f34f6df4b794#94dbb698b533f19361ba771d9d11f34f6df4b794"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=a491c3a5be3f1c698862635a26d457e824720eb5#a491c3a5be3f1c698862635a26d457e824720eb5"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
@@ -4242,6 +4243,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
