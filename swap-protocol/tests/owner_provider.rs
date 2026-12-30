@@ -347,9 +347,16 @@ async fn test_flow_answer_without_refs_is_dropped() {
 }
 
 #[tokio::test]
-async fn test_flow_app_with_extra_permissions_cannot_join() {
+async fn test_flow_app_runs_with_more_permissions_but_not_with_fewer() {
     let w = World::new();
-    let joined = w.join(&w.owner, "wallet", "swap", &Permission::ALL).await;
+    // The client asks the same at a join and a renewal: only the approval's own check refuses
+    // a permission more.
+    let wallet = w.join(&w.owner, "wallet", "swap", &Permission::ALL).await;
+    let cert = wallet.unwrap().cert().clone();
+    let protocol = SwapProtocol::owner(|_| Vec::new());
+    assert!(protocol.check_approval(&cert).is_err());
+    let fewer = [Permission::ClaimsRead, Permission::ClaimsWrite];
+    let joined = w.join(&w.owner, "other", "swap", &fewer).await;
     let error = joined.err().unwrap_or_default();
     assert!(error.contains("swap spec Section 2"), "{error}");
 }

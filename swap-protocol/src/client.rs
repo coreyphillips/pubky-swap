@@ -333,10 +333,11 @@ pub struct Received {
     pub accepted_at_ms: u64,
 }
 
-/// Check the permissions of a certificate that is issued or taken as the app's own against its
-/// swap scopes (swap spec Section 2): it holds at least what each swap scope it carries needs,
-/// and, when every scope it carries is a swap scope, exactly their union. Another app's
-/// certificate is never checked with this: a reader asks only for the scope its use names.
+/// Check the permissions of an app's own certificate against its swap scopes (swap spec Section
+/// 2): it holds at least what each swap scope it carries needs. One it holds beyond them is no
+/// reason to refuse it, since a later signer may give a scope more permissions; only
+/// [`SwapProtocol::check_approval`] refuses that. Another app's certificate is never checked
+/// with this: a reader asks only for the scope its use names.
 ///
 /// # Errors
 ///
@@ -357,13 +358,6 @@ pub fn check_certificate(cert: &AppCert) -> Result<(), String> {
             "swap spec Section 2: a scope under the swap roots the protocol doesn't define".into(),
         );
     }
-    let all_swap = !scopes.is_empty() && scopes.iter().all(|s| SwapScope::parse(s).is_some());
-    if all_swap && cert.permissions() != needed.as_slice() {
-        return Err(
-            "swap spec Section 2: the certificate's permissions are not its swap scopes' union"
-                .into(),
-        );
-    }
     Ok(())
 }
 
@@ -379,22 +373,64 @@ pub struct SwapProtocol {
 
 impl SwapProtocol {
     /// The protocol for an app of either scope. Beside another protocol's scope it checks only
-    /// that the certificate holds the permissions swap needs, since it can't tell what the
-    /// other one adds.
+    /// the permissions swap needs, since it can't tell what the other one adds.
     pub fn new() -> Self {
         Self::default()
     }
 
     /// The protocol for a wallet, which owns swaps and never provides them: its own
-    /// certificate never holds `swap_provide`, and once it holds `swap`, it holds exactly the
+    /// certificate never holds `swap_provide`, and once it holds `swap`, it holds at least the
     /// permissions its scopes need, `beside` giving those of the scopes that aren't swap's.
-    /// The client checks it at a join, a load, a restore and a renewal, so a certificate with
-    /// a permission no scope needs is refused at each (Dispatch wire 3.1). One without `swap`
+    /// The client checks it at a join, a load, a restore and a renewal. One without `swap`
     /// passes: an installed wallet registers the protocol before its signer grants the scope.
     pub fn owner(beside: PermissionsBeside) -> Self {
         Self {
             owner: Some(beside),
         }
+    }
+
+    /// Check a certificate the signer has just approved, before the app joins with it (swap
+    /// spec Section 2, "Permissions are checked where a certificate is issued"): it passes the
+    /// check of the app's own certificate, and once it holds a swap scope, it holds no
+    /// permission its scopes don't need. [`SwapProtocol::new`] can tell that only of a
+    /// certificate with no scope but swap's.
+    ///
+    /// Only for an approval: a certificate the app holds or renews into may hold more.
+    ///
+    /// # Errors
+    ///
+    /// The rule it breaks.
+    pub fn check_approval(&self, cert: &AppCert) -> Result<(), String> {
+        self.check_own_certificate(cert)?;
+        let holds_swap = cert.scopes().iter().any(|s| SwapScope::parse(s).is_some());
+        match self.needed(cert) {
+            Some(needed) if holds_swap && cert.permissions() != needed.as_slice() => Err(
+                "Dispatch wire 3.1: the certificate's permissions are not its scopes' union".into(),
+            ),
+            _ => Ok(()),
+        }
+    }
+
+    /// The permissions all scopes of `cert` need, in the order a certificate lists them, or
+    /// `None` when it carries a scope whose needs this protocol can't tell.
+    fn needed(&self, cert: &AppCert) -> Option<Vec<Permission>> {
+        let (own, others): (Vec<&str>, Vec<&str>) = cert
+            .scopes()
+            .iter()
+            .map(String::as_str)
+            .partition(|s| SwapScope::parse(s).is_some());
+        let others = match self.owner {
+            Some(beside) => beside(&others),
+            None if others.is_empty() => Vec::new(),
+            None => return None,
+        };
+        let own = permissions_for(&own);
+        let needed = Permission::ALL.into_iter();
+        Some(
+            needed
+                .filter(|p| own.contains(p) || others.contains(p))
+                .collect(),
+        )
     }
 }
 
@@ -407,9 +443,9 @@ impl Protocol for SwapProtocol {
     /// wallet's the stricter one of [`SwapProtocol::owner`].
     fn check_own_certificate(&self, cert: &AppCert) -> Result<(), String> {
         check_certificate(cert)?;
-        let Some(beside) = self.owner else {
+        if self.owner.is_none() {
             return Ok(());
-        };
+        }
         if cert.holds_scope(SwapScope::SwapProvide.name()) {
             return Err("swap spec Section 2: a wallet never provides swaps".into());
         }
@@ -418,19 +454,10 @@ impl Protocol for SwapProtocol {
         if !cert.holds_scope(SwapScope::Swap.name()) {
             return Ok(());
         }
-        let (own, others): (Vec<&str>, Vec<&str>) = cert
-            .scopes()
-            .iter()
-            .map(String::as_str)
-            .partition(|s| SwapScope::parse(s).is_some());
-        let (own, others) = (permissions_for(&own), beside(&others));
-        let needed: Vec<Permission> = Permission::ALL
-            .into_iter()
-            .filter(|p| own.contains(p) || others.contains(p))
-            .collect();
-        if cert.permissions() != needed.as_slice() {
+        let needed = self.needed(cert).unwrap_or_default();
+        if !needed.iter().all(|p| cert.permissions().contains(p)) {
             return Err(
-                "Dispatch wire 3.1: the certificate's permissions are not its scopes' union".into(),
+                "Dispatch wire 3.1: the certificate lacks a permission its scopes need".into(),
             );
         }
         Ok(())
@@ -818,8 +845,6 @@ mod tests {
             &[Permission::ClaimsRead, Permission::ClaimsWrite],
         );
         assert!(check_certificate(&without_reply).is_err());
-        let extra = cert("w", &["swap"], &Permission::ALL);
-        assert!(check_certificate(&extra).is_err());
         let undefined = cert("w", &["swap", "swap_x"], &permissions_for(&["swap"]));
         assert!(check_certificate(&undefined).is_err());
     }
@@ -849,8 +874,6 @@ mod tests {
 
     #[test]
     fn test_client_swap_beside_another_protocol_still_needs_its_permissions() {
-        // The exact-union rule doesn't apply beside another protocol's scope, so the
-        // permission rule alone refuses a certificate without `reply.add`.
         let partial = cert(
             "w",
             &["swap", "other"],
@@ -879,7 +902,6 @@ mod tests {
             cert("w", &["swap"], &[Permission::ReplyAdd]),
         ];
         for sender in senders {
-            assert!(check_certificate(&sender).is_err());
             let commit = protocol.check_scopes(&message(Kind::Commit), &sender, &desk);
             assert_eq!(commit, Ok(()));
             assert!(protocol.receives("swap.contract", &sender));
@@ -893,7 +915,7 @@ mod tests {
     }
 
     #[test]
-    fn test_client_owner_takes_only_the_exact_permissions_of_its_scopes() {
+    fn test_client_owner_needs_the_permissions_of_all_its_scopes() {
         // The other protocol's table: `notes` needs `lists.read`.
         fn beside(scopes: &[&str]) -> Vec<Permission> {
             if scopes.contains(&"notes") {
@@ -911,30 +933,58 @@ mod tests {
             .collect();
         let good = cert("w", &["notes", "swap"], &exact);
         assert_eq!(wallet.check_own_certificate(&good), Ok(()));
+        assert_eq!(wallet.check_approval(&good), Ok(()));
         assert!(!wallet.accepts(&good).is_empty());
-        // A permission neither scope needs passes the open protocol only.
+        // One with a permission neither scope needs, as a later signer may issue at a renewal,
+        // still runs swaps. Only an approval refuses it.
         let surplus = cert("w", &["notes", "swap"], &Permission::ALL);
-        assert_eq!(SwapProtocol::new().check_own_certificate(&surplus), Ok(()));
-        assert!(wallet.check_own_certificate(&surplus).is_err());
+        assert_eq!(wallet.check_own_certificate(&surplus), Ok(()));
+        assert_eq!(wallet.accepts(&surplus), wallet.accepts(&good));
+        let contract = message(Kind::Contract);
+        let desk = app("swap_provide");
+        assert_eq!(wallet.check_scopes(&contract, &desk, &surplus), Ok(()));
+        assert!(wallet.check_approval(&surplus).is_err());
         // One the other scope needs is missing.
         let short = cert("w", &["notes", "swap"], &permissions_for(&["swap"]));
         assert!(wallet.check_own_certificate(&short).is_err());
+        assert!(wallet.check_approval(&short).is_err());
         // An installed wallet registers the protocol before it is granted `swap`.
         let before = cert("w", &["notes"], &[Permission::ListsRead]);
         assert_eq!(wallet.check_own_certificate(&before), Ok(()));
+        assert_eq!(wallet.check_approval(&before), Ok(()));
+        // Until then, what it holds beyond its scopes is the other protocols' to judge.
+        let others = cert("w", &["notes"], &Permission::ALL);
+        assert_eq!(wallet.check_approval(&others), Ok(()));
         assert!(wallet.accepts(&before).is_empty());
-        // A provider's certificate takes the kinds a wallet sends, seen from the wallet.
-        let provider = app("swap_provide");
-        assert_eq!(
-            wallet.accepts(&provider),
-            SwapProtocol::new().accepts(&provider)
-        );
-        assert!(wallet.accepts(&provider).contains(&"swap.commit".into()));
+        // A provider's certificate receives the kinds a wallet sends, whatever else it holds.
+        let needed = permissions_for(&["swap_provide"]);
+        for provider in [
+            app("swap_provide"),
+            cert("p", &["swap_provide"], &Permission::ALL),
+            cert("p", &["swap_provide", "swap_later"], &needed),
+        ] {
+            assert!(wallet.receives("swap.commit", &provider));
+            assert!(!wallet.receives("swap.contract", &provider));
+        }
         // A wallet never provides.
         assert_eq!(wallet.check_own_certificate(&app("swap")), Ok(()));
         assert!(wallet.check_own_certificate(&app("swap_provide")).is_err());
         let both = cert("w", &["swap", "swap_provide"], &Permission::ALL);
         assert!(wallet.check_own_certificate(&both).is_err());
+    }
+
+    #[test]
+    fn test_client_approval_of_an_app_of_either_scope() {
+        let protocol = SwapProtocol::new();
+        for scope in ["swap", "swap_provide"] {
+            assert_eq!(protocol.check_approval(&app(scope)), Ok(()));
+            let surplus = cert("w", &[scope], &Permission::ALL);
+            assert_eq!(protocol.check_own_certificate(&surplus), Ok(()));
+            assert!(protocol.check_approval(&surplus).is_err());
+            // What the other protocol's scope needs is not known here.
+            let beside = cert("w", &["other", scope], &Permission::ALL);
+            assert_eq!(protocol.check_approval(&beside), Ok(()));
+        }
     }
 
     #[test]
