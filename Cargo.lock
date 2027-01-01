@@ -3881,32 +3881,24 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=0b427f61c1c81651c02dfdda1dc509b5417b13e5#0b427f61c1c81651c02dfdda1dc509b5417b13e5"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1cef14508465625c806b2e92047bd2a5d8ece4cd#1cef14508465625c806b2e92047bd2a5d8ece4cd"
 dependencies = [
  "blake3",
- "bytes",
  "ed25519-dalek 3.0.0",
  "futures-util",
+ "getrandom 0.2.17",
  "getrandom 0.3.4",
- "h2",
- "http-body-util",
- "hyper",
- "hyper-util",
  "pubky-dispatch-core",
- "reqwest 0.12.28",
  "serde",
  "serde_json",
  "thiserror 2.0.18",
- "tokio",
- "tokio-rustls",
- "url",
- "webpki-roots 1.0.8",
+ "web-time",
 ]
 
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=0b427f61c1c81651c02dfdda1dc509b5417b13e5#0b427f61c1c81651c02dfdda1dc509b5417b13e5"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1cef14508465625c806b2e92047bd2a5d8ece4cd#1cef14508465625c806b2e92047bd2a5d8ece4cd"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3925,8 +3917,10 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=0b427f61c1c81651c02dfdda1dc509b5417b13e5#0b427f61c1c81651c02dfdda1dc509b5417b13e5"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=1cef14508465625c806b2e92047bd2a5d8ece4cd#1cef14508465625c806b2e92047bd2a5d8ece4cd"
 dependencies = [
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
  "pubky-dispatch-client",
  "pubky-dispatch-core",
  "serde",
@@ -4243,7 +4237,6 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "futures-core",
- "h2",
  "http",
  "http-body",
  "http-body-util",
